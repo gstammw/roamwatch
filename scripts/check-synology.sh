@@ -36,6 +36,7 @@ if not snapshot or snapshot["stale"]:
     raise SystemExit("Monitor has no current observer snapshot")
 print("Monitor has a current observer snapshot.")
 print(f"APs in monitor inventory: {len(status.get('access_points', []))}")
+print(f"Syslog sources recorded: {len(status.get('aps', []))}")
 PY
 }
 

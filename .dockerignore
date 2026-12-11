@@ -25,6 +25,8 @@ sources/**
 !sources/ubus-getrandom-compat.patch
 !sources/usteer-station-age.patch
 !THIRD_PARTY_NOTICES.md
+!LICENSE
+!LICENSING.md
 !licenses/
 licenses/**
 !licenses/GPL-2.0.txt

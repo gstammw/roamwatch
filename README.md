@@ -13,7 +13,20 @@ These views were captured from RoamWatch using anonymized example data.
 
 ![Live clients with Wi-Fi security, link rates, throughput, signal and a roaming shortcut](docs/screenshots/live-clients.png)
 
-[Roaming and logs](docs/screenshots/roaming-and-logs.png) · [Station details and roaming targets](docs/screenshots/station-details.png) · [Access points](docs/screenshots/access-points.png) · [Statistics](docs/screenshots/statistics.png) · [AP telemetry](docs/screenshots/ap-telemetry.png)
+<details>
+<summary>Roaming and logs, station details, access points, statistics, and AP telemetry</summary>
+
+![Roaming and logs filtered to a smartphone with Fast Transition and SAE events](docs/screenshots/roaming-and-logs.png)
+
+![Station details showing nearby roaming targets with channels, channel widths and signal](docs/screenshots/station-details.png)
+
+![Access point radios grouped by AP with SSIDs, channels and channel widths](docs/screenshots/access-points.png)
+
+![Roaming and Fast Transition statistics grouped by client and SSID](docs/screenshots/statistics.png)
+
+![AP telemetry with agent versions, last reports and FRITZ!Box TR-064 status](docs/screenshots/ap-telemetry.png)
+
+</details>
 
 ## Requirements
 
