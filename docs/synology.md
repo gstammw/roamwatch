@@ -10,7 +10,7 @@ Copy the source and `scripts/test-synology-isolated.sh` to a separate directory 
 sh scripts/test-synology-isolated.sh
 ```
 
-The test builds both images and uses temporary containers and a private bridge. It checks `ubus`, the observer snapshot, monitor authentication and TCP syslog through the relay. The test publishes zero host ports, uses fresh temporary data and requires zero changes to AP settings. The Docker host needs internet access to build the images. The test removes its containers and network when it exits. Use the cutover checks below to verify actual AP traffic over the management VLAN when migrating to DSM.
+The test builds both images and uses temporary containers and a private bridge. On DSM installations without the Buildx plugin, it selects the classic Docker builder. It checks `ubus`, the observer snapshot, monitor authentication and TCP syslog through the relay. The test publishes zero host ports, uses fresh temporary data and requires zero changes to AP settings. The Docker host needs internet access to build the images. The test removes its containers and network when it exits. Use the cutover checks below to verify actual AP traffic over the management VLAN when migrating to DSM.
 
 ## Connect to the AP management VLAN
 

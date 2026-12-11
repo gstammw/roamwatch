@@ -41,8 +41,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libjson-c5 libs
 COPY --from=build /usr/local/lib/*.so* /usr/local/lib/
 COPY --from=build /usr/local/bin/ubus /usr/local/bin/ssh /usr/local/bin/
 COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /usr/local/sbin/
-RUN ldconfig
-COPY --chmod=644 LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
+COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
+RUN ldconfig && chmod 644 /usr/share/doc/roamwatch/*
 WORKDIR /app
 COPY observer.py telemetry_worker.py syslog_server.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init ./
 CMD ["python", "/app/observer.py"]

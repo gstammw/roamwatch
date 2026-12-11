@@ -30,8 +30,17 @@ token=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
 test "${#password}" -eq 64
 test "${#token}" -eq 64
 
-DOCKER_BUILDKIT=1 docker build --tag "$monitor_image" .
-DOCKER_BUILDKIT=1 docker build --file Dockerfile.observer --tag "$observer_image" .
+if [ -z "${DOCKER_BUILDKIT:-}" ]; then
+    if docker buildx version >/dev/null 2>&1; then
+        DOCKER_BUILDKIT=1
+    else
+        DOCKER_BUILDKIT=0
+        printf '%s\n' 'Buildx unavailable. Using the classic Docker builder.'
+    fi
+fi
+export DOCKER_BUILDKIT
+docker build --tag "$monitor_image" .
+docker build --file Dockerfile.observer --tag "$observer_image" .
 docker network create --driver bridge --internal "$prefix" >/dev/null
 docker run --detach --init --name "$monitor" --network "$prefix" --network-alias monitor \
     --env WEB_USER=smoke --env "WEB_PASSWORD=$password" --env "OBSERVER_TOKEN=$token" \
