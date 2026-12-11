@@ -22,7 +22,7 @@ services:
       - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
     volumes:
       - monitor-data:/data
-      - ./config:/config:ro
+      - "${ROAMWATCH_CONFIG_DIR:-./config}:/config:ro"
     networks:
       - backend
     labels:

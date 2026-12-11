@@ -125,6 +125,8 @@ Open **AP telemetry** and select **Deploy telemetry** or **Deploy to all APs**. 
 
 ## Configuration and upgrades
 
+Keep your site's settings and SSH material on the installation host. [Local installation files and Git hooks](docs/local-installation-files.md)
+
 The defaults are in [`.env.example`](.env.example). Keep the action and sighting limits larger than the corresponding reporting intervals.
 
 | Setting | Default | Purpose |

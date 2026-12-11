@@ -1,8 +1,10 @@
 import importlib.util
+import json
 import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +21,27 @@ SPEC.loader.exec_module(enroll)
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_external_environment_is_used_for_enrollment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            instance = Path(directory)
+            config = instance / "private config"
+            keys = instance / "private keys"
+            config.mkdir()
+            (config / "sites.json").write_text(json.dumps({
+                "sites": {"main": {}},
+                "access_points": [{"site": "main", "name": "AP fixture", "ssh_ip": "192.0.2.101"}],
+            }))
+            env_file = instance / ".env"
+            env_file.write_text(
+                f'ROAMWATCH_CONFIG_DIR="{config}"\nROAMWATCH_DEPLOY_SSH_DIR="{keys}"\nOBSERVER_IP=192.0.2.200\n'
+            )
+            args = ["prepare-ap-telemetry-deploy.py", "--env-file", str(env_file), "--site", "main"]
+            with patch.object(sys, "argv", args), patch.dict(os.environ, {}, clear=True), patch.object(enroll, "prepare") as prepare:
+                self.assertEqual(enroll.main(), 0)
+            self.assertEqual(prepare.call_args.args[0], "192.0.2.101")
+            self.assertEqual(prepare.call_args.kwargs["config_dir"], config)
+            self.assertEqual(prepare.call_args.kwargs["ssh_dir"], keys)
+
     def test_only_approved_archive_and_target(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)

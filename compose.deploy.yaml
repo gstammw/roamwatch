@@ -7,4 +7,4 @@ services:
       TELEMETRY_DEPLOY: "1"
       TELEMETRY_INTERVAL: ${TELEMETRY_INTERVAL:-8}
     volumes:
-      - ./deploy-ssh:/run/deploy-ssh:ro
+      - "${ROAMWATCH_DEPLOY_SSH_DIR:-./deploy-ssh}:/run/deploy-ssh:ro"

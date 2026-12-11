@@ -16,7 +16,10 @@ from pathlib import Path
 from telemetry_worker import telemetry_archive
 
 PROJECT = Path(__file__).resolve().parent
-DEFAULT_INVENTORY = PROJECT / "config" / "sites.json"
+INSTANCE_SETTINGS = {
+    "OBSERVER_IP", "OBSERVER_SYSLOG_PORT", "TELEMETRY_INTERVAL",
+    "ROAMWATCH_CONFIG_DIR", "ROAMWATCH_DEPLOY_SSH_DIR",
+}
 INSTALL_RESTRICTED_KEY = r'''
 set -eu
 umask 077
@@ -99,9 +102,8 @@ def dispatcher_script(target, port, interval):
     )
 
 
-def prepare(address, name, interface, *, dispatcher, key_address=None, jump=None):
-    config = PROJECT / "config" / "deploy-targets.json"
-    ssh_dir = PROJECT / "deploy-ssh"
+def prepare(address, name, interface, *, dispatcher, config_dir, ssh_dir, key_address=None, jump=None):
+    config = config_dir / "deploy-targets.json"
     local_hosts = Path.home() / ".ssh" / "known_hosts"
     trusted_address = key_address or address
     keys = host_keys(local_hosts, trusted_address)
@@ -125,7 +127,8 @@ def prepare(address, name, interface, *, dispatcher, key_address=None, jump=None
         raise ValueError(f"{name} already has another address in {config}")
     targets[management] = name
 
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ssh_dir.chmod(0o700)
     known_hosts = ssh_dir / "known_hosts"
     previous = host_keys(known_hosts, management)
@@ -216,16 +219,20 @@ def process_inventory(path, site, interface, jump, *, include_down=False, operat
     return int(failed != 0)
 
 
-def deployment_settings(args):
+def read_instance_settings(dotenv):
     settings = {}
-    dotenv = PROJECT / ".env"
     if dotenv.is_file():
         for line in dotenv.read_text().splitlines():
-            if match := re.match(r"^\s*(?:export\s+)?(OBSERVER_IP|OBSERVER_SYSLOG_PORT|TELEMETRY_INTERVAL)\s*=(.*)$", line):
+            match = re.match(r"^\s*(?:export\s+)?([A-Z_][A-Z_0-9]*)\s*=(.*)$", line)
+            if match and match[1] in INSTANCE_SETTINGS:
                 parts = shlex.split(match[2], comments=True)
                 if len(parts) > 1:
-                    raise ValueError(f"Use an explicit deployment flag for {match[1]}")
+                    raise ValueError(f"Quote the value of {match[1]} in the environment file")
                 settings[match[1]] = parts[0] if parts else ""
+    return settings
+
+
+def deployment_settings(args, settings):
     target = args.target or os.environ.get("TELEMETRY_TARGET") or os.environ.get("OBSERVER_IP") or settings.get("OBSERVER_IP")
     if not target:
         raise ValueError("Set --target or OBSERVER_IP to the collector IPv4 address")
@@ -242,7 +249,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ssh_ip", type=ipaddress.IPv4Address, nargs="?")
     parser.add_argument("ap_name", nargs="?")
-    parser.add_argument("--inventory", type=Path, help="AP inventory (default for site commands: config/sites.json)")
+    parser.add_argument("--inventory", type=Path, help="AP inventory (default: sites.json in the instance config directory)")
+    parser.add_argument("--env-file", type=Path, default=PROJECT / ".env", help="Local Compose environment file")
     parser.add_argument("--site", "--group", dest="site", help="Select an inventory site")
     parser.add_argument("--include-down", action="store_true", help="Include disabled inventory entries")
     parser.add_argument("--jump", type=ipaddress.IPv4Address, help="Connect through this trusted OpenWrt AP")
@@ -256,18 +264,22 @@ def main():
     args = parser.parse_args()
     jump = str(args.jump) if args.jump else None
     try:
-        target, port, interval = deployment_settings(args)
+        settings = read_instance_settings(args.env_file)
+        config_dir = PROJECT / (os.environ.get("ROAMWATCH_CONFIG_DIR") or settings.get("ROAMWATCH_CONFIG_DIR") or "config")
+        ssh_dir = PROJECT / (os.environ.get("ROAMWATCH_DEPLOY_SSH_DIR") or settings.get("ROAMWATCH_DEPLOY_SSH_DIR") or "deploy-ssh")
+        target, port, interval = deployment_settings(args, settings)
         if args.direct_deploy:
             operation = direct_installer(target, port, interval, accept_new=args.accept_new_host_keys)
         else:
             dispatcher = dispatcher_script(target, port, interval)
 
             def operation(address, name, interface, *, key_address, jump):
-                prepare(address, name, interface, dispatcher=dispatcher, key_address=key_address, jump=jump)
+                prepare(address, name, interface, dispatcher=dispatcher, config_dir=config_dir, ssh_dir=ssh_dir,
+                        key_address=key_address, jump=jump)
         if args.inventory or args.site or args.direct_deploy:
             if args.ssh_ip or args.ap_name or args.host_key_ip:
                 parser.error("Use either --inventory or an individual AP")
-            return process_inventory(args.inventory or DEFAULT_INVENTORY, args.site, args.interface, jump,
+            return process_inventory(args.inventory or config_dir / "sites.json", args.site, args.interface, jump,
                                      include_down=args.include_down, operation=operation)
         if not args.ssh_ip or not args.ap_name:
             parser.error("Supply an SSH IP and AP name, or use --inventory")

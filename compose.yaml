@@ -21,7 +21,7 @@ services:
       - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"
     volumes:
       - monitor-data:/data
-      - ./config:/config:ro
+      - "${ROAMWATCH_CONFIG_DIR:-./config}:/config:ro"
     networks:
       backend: {}
     labels:
