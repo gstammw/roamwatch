@@ -12,6 +12,7 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
@@ -64,6 +65,27 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class FritzConfigurationError(ValueError):
+    pass
+
+
+def fritz_failure(error):
+    if isinstance(error, HTTPError):
+        code = error.code
+        error.close()
+        return ("access_denied" if code in (401, 403) else "http_error"), code
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, ssl.SSLError):
+        return "tls_error", None
+    if isinstance(reason, TimeoutError):
+        return "timeout", None
+    if isinstance(error, FritzConfigurationError):
+        return "configuration_error", None
+    if isinstance(error, (ValueError, ET.ParseError)):
+        return "invalid_response", None
+    return "unreachable", None
+
+
 class FritzBox:
     def __init__(self, entry):
         self.url = entry["url"].rstrip("/")
@@ -93,9 +115,18 @@ class FritzBox:
         return ET.fromstring(data)
 
     def read_hosts(self):
+        try:
+            password = self.password_file.read_text().strip()
+        except (OSError, UnicodeError) as error:
+            raise FritzConfigurationError("Cannot read the TR-064 password file") from error
+        if not password:
+            raise FritzConfigurationError("The TR-064 password file is empty")
         manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        manager.add_password(None, self.url + "/", self.username, self.password_file.read_text().strip())
-        tls = ssl.create_default_context(cafile=self.ca_file) if self.origin[0] == "https" else None
+        manager.add_password(None, self.url + "/", self.username, password)
+        try:
+            tls = ssl.create_default_context(cafile=self.ca_file) if self.origin[0] == "https" else None
+        except (OSError, ValueError, TypeError) as error:
+            raise FritzConfigurationError("Cannot load the TR-064 CA file") from error
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect(),
             urllib.request.HTTPDigestAuthHandler(manager),
@@ -143,19 +174,52 @@ class FritzInventory:
     def __init__(self, path, interval):
         self.interval = interval
         self.routers = []
-        path = Path(path)
-        if path.is_file():
-            self.routers = [FritzBox(row) for row in json.loads(path.read_text())]
+        self.configuration_error = False
+        try:
+            rows = json.loads(Path(path).read_text())
+            if not isinstance(rows, list):
+                raise ValueError("Expected an array of FRITZ!Boxes")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.configuration_error = True
+            LOG.warning("Could not load the FRITZ!Box configuration")
+        else:
+            for index, row in enumerate(rows, start=1):
+                try:
+                    self.routers.append(FritzBox(row))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    self.configuration_error = True
+                    LOG.warning("Invalid FRITZ!Box configuration in entry %d", index)
         self.snapshots = {}
+        self.checks = {}
+
+    def refresh_router(self, router):
+        try:
+            hosts = router.read_hosts()
+        except (OSError, ValueError, ET.ParseError) as error:
+            state, http_status = fritz_failure(error)
+            LOG.warning("Could not read FRITZ!Box hosts from %s (%s%s)", router.url, state,
+                        f", HTTP {http_status}" if http_status is not None else "")
+        else:
+            self.snapshots[router] = (time.monotonic(), hosts)
+            state, http_status = "ok", None
+        checked_at = time.time()
+        last_success = checked_at if state == "ok" else self.checks.get(router, {}).get("last_success")
+        self.checks[router] = {"state": state, "checked_at": checked_at,
+                               "last_success": last_success, "http_status": http_status}
 
     def refresh(self, stop):
         while not stop.is_set():
             for router in self.routers:
-                try:
-                    self.snapshots[router] = (time.monotonic(), router.read_hosts())
-                except (OSError, ValueError, ET.ParseError) as error:
-                    LOG.warning("Could not read FRITZ!Box hosts from %s (%s)", router.url, error)
+                self.refresh_router(router)
             stop.wait(self.interval)
+
+    def status(self):
+        return {"configuration_error": self.configuration_error, "routers": [
+            {"router": router.origin[1], **self.checks.get(router, {"state": "pending"})}
+            for router in self.routers
+        ]}
 
     def lookup(self, mac, ssid, *, include_inactive=False):
         fresh = [hosts[mac] for router, (seen, hosts) in self.snapshots.copy().items()

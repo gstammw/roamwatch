@@ -2,8 +2,10 @@
 
 For a vulnerability, use private vulnerability reporting once enabled in the RoamWatch repository. Include the version and steps to reproduce it. Remove credentials, private SSH keys and client identifiers from attachments.
 
-- Use HTTPS for browser access. Keep the upstream HTTP port on a trusted network.
+- Put the dashboard behind an HTTPS reverse proxy and limit access to the management LAN or a VPN. Keep port 8080 private and block `/api/observer` at the proxy. Use separate random values for `WEB_PASSWORD` and `OBSERVER_TOKEN`. [Reverse proxy setup and checks](docs/https.md)
+- HTTP Basic Auth grants full dashboard access through one shared account. Use it for a private installation with trusted administrators. An identity-aware proxy can add individual accounts, MFA and access logging when several people need access. Every user who reaches the dashboard with the RoamWatch credentials has the same permissions.
 - Restrict syslog TCP traffic to the AP management IPs or CIDRs. Syslog and telemetry use unauthenticated TCP.
 - Enable AP actions only if required. Enroll APs using a separate administrator key and replace legacy unrestricted observer keys. Revoke the public key from enrolled APs if the observer private key is exposed.
 - Protect configuration, backups and the SQLite volume. The logs can contain local device data.
+- Keep Docker, the reverse proxy and the RoamWatch images up to date. Use the repository's image scan before releases and review its findings against the components used at runtime.
 - Activate the local Git hooks when developing RoamWatch and keep real installation files outside the source checkout. [Local installation files](docs/local-installation-files.md)

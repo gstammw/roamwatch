@@ -2,6 +2,7 @@
 import argparse
 import base64
 import binascii
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -55,7 +56,18 @@ LOCAL_LOG = re.compile(
 )
 SERVICE = re.compile(r"^(?P<service>[\w./-]+)(?:\[\d+\])?:\s*(?P<body>.*)$")
 DASHBOARD = Path(__file__).with_name("dashboard.html")
+CONTENT_POLICY = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 METRICS = StationMetrics()
+
+
+def dashboard_policy(document):
+    directives = [CONTENT_POLICY, "connect-src 'self'", "img-src 'self'"]
+    for tag in ("script", "style"):
+        blocks = re.findall(rf"<{tag}>(.*?)</{tag}>", document, re.DOTALL)
+        hashes = [base64.b64encode(hashlib.sha256(block.encode()).digest()).decode() for block in blocks]
+        if hashes:
+            directives.append(f"{tag}-src " + " ".join(f"'sha256-{digest}'" for digest in hashes))
+    return "; ".join(directives)
 
 
 @contextmanager
@@ -587,17 +599,19 @@ class WebHandler(BaseHTTPRequestHandler):
             pass
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="WLAN Monitor", charset="UTF-8"')
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
         return False
 
-    def send_data(self, status, content_type, content):
+    def send_data(self, status, content_type, content, *, policy=CONTENT_POLICY):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", policy)
         self.end_headers()
         self.wfile.write(content)
 
@@ -609,7 +623,8 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         if url.path == "/":
-            self.send_data(200, "text/html; charset=utf-8", DASHBOARD.read_bytes())
+            document = DASHBOARD.read_text(encoding="utf-8")
+            self.send_data(200, "text/html; charset=utf-8", document.encode(), policy=dashboard_policy(document))
         elif url.path == "/api/status":
             query = parse_qs(url.query)
             topology = query.get("view") == ["aps"]
@@ -621,6 +636,7 @@ class WebHandler(BaseHTTPRequestHandler):
             with database() as conn:
                 status = deployment_overview(conn, self.server.aliases, self.server.deployments,
                                              self.server.observer_auth is not None)
+            status["fritzbox"] = self.server.fritz.status()
             self.send_json(200, status)
         elif url.path == "/api/station-details":
             self.station_details(parse_qs(url.query))

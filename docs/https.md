@@ -1,24 +1,56 @@
 # HTTPS reverse proxy
 
-RoamWatch serves HTTP on port 8080 inside Docker. Your reverse proxy handles TLS. The observer remains on the backend network and AP syslog uses its separately configured TCP endpoint.
+Use HTTPS for regular dashboard access, including on the LAN. Let Traefik, Caddy or another reverse proxy terminate TLS. Bind the proxy to a trusted LAN or make it available through a VPN. Use a certificate trusted by your browsers and open the dashboard by the hostname covered by that certificate.
+
+RoamWatch serves HTTP on port 8080 inside Docker. Basic Auth sends the same Base64-encoded credentials with authenticated requests, so the browser-facing connection needs TLS. Use a unique random password generated with `openssl rand -hex 24`. Basic Auth is suitable for a private dashboard with trusted administrators. It provides one shared account with full dashboard privileges. For named accounts, MFA or access logging, restrict access through a VPN or an identity-aware proxy in front of RoamWatch. Keep RoamWatch Basic Auth enabled and preserve the `Authorization` header to the monitor. [HTTP Basic authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication#basic_authentication_scheme)
+
+Keep the HTTP upstream on a trusted Docker network. The observer remains on the backend network and reports internally using a separate token. AP syslog and agent telemetry use their own TCP endpoint, separate from the HTTPS dashboard. Use an AP source allowlist and a trusted network for that traffic.
 
 ## Existing Traefik or Caddy on the same host
 
-Attach the existing proxy to a trusted Docker network, for example `roamwatch-proxy`. Set `ROAMWATCH_PROXY_NETWORK=roamwatch-proxy` in the RoamWatch `.env` and add `-f compose.proxy-network.yaml` to the RoamWatch command. The new Docker alias is `roamwatch-monitor` by default. Keep the networks that hold the observer and any optional AP actions.
+Attach the existing proxy to a trusted Docker network, for example `roamwatch-proxy`. Create it once with `docker network create roamwatch-proxy` if it does not exist. Declare it as an external network in the proxy's Compose project and attach the proxy service to it. Set `ROAMWATCH_PROXY_NETWORK=roamwatch-proxy` in the RoamWatch `.env` and add `-f compose.proxy-network.yaml` to the RoamWatch command. The new Docker alias is `roamwatch-monitor` by default. Keep the networks that hold the observer and any optional AP actions.
 
-For a proxy-only dashboard, omit `compose.lan.yaml`. Add `-f compose.proxy-private.yaml` if the observer receives syslog and the installed Compose supports `!reset`. This removes the monitor's host port mappings. On older Synology Compose, remove the monitor's web port mapping from the base file instead. Preserve a direct syslog port mapping if your installation uses it.
+For a proxy-only dashboard, omit `compose.lan.yaml` so the monitor has no separate LAN address. If the observer receives syslog, add `-f compose.proxy-private.yaml` as the last port-mapping override. This removes the monitor's host port mappings. For example, a project with an observer but without AP actions uses:
 
-- Copy [the Traefik example](../examples/traefik-roamwatch.yaml) into the file provider directory. Adjust the hostname, HTTPS entrypoint and certificate configuration.
+```sh
+docker compose -p openwrt-wifi-monitor -f compose.yaml -f compose.observer.yaml \
+  -f compose.proxy-network.yaml -f compose.proxy-private.yaml up -d
+```
+
+Keep your existing project name and any `--env-file` or `compose.deploy.yaml` arguments. If APs send syslog directly to the monitor, keep the `5514/tcp` mapping and remove only the web mapping. With Compose 2.36 or newer, place this override in your local installation directory and use it in place of `compose.proxy-private.yaml`:
+
+```yaml
+services:
+  monitor:
+    ports: !override
+      - "${MONITOR_LAN_IP:?Set the syslog bind address}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"
+```
+
+On older Synology Compose versions that lack the override tags, remove the monitor's web port mapping from the base file and preserve any required direct syslog mapping.
+
+- Copy [the Traefik example](../examples/traefik-roamwatch.yaml) into the enabled file provider directory. Adjust the hostname and HTTPS entrypoint. `tls: {}` uses the certificates available to Traefik. If using a certificate resolver for this host, set `tls.certResolver` to its name. For a private name such as `roamwatch.home.arpa`, load a certificate from a private CA and trust that CA on your clients. [Traefik TLS certificates](https://doc.traefik.io/traefik/https/tls/)
 - Alternatively, add [the Caddy site block](../examples/Caddyfile.existing) to the existing Caddyfile. Adjust the hostname and the `tls` directive.
 
-The examples proxy to `http://roamwatch-monitor:8080` and exclude `/api/observer` from the web route. Add the alias to `NO_PROXY` on the proxy service if it also uses an outbound HTTP proxy. Verify that HTTPS login works, direct HTTP access is limited as intended and the proxy returns 404 for the observer path.
+The examples proxy to `http://roamwatch-monitor:8080` and exclude `/api/observer` from the web route. Set the same proxy filter when using another proxy. Add the alias to `NO_PROXY` on the proxy service if it also uses an outbound HTTP proxy. Avoid enabling a second Basic Auth middleware on this route, because both layers use the `Authorization` header. If the proxy also listens on port 80, redirect that traffic to HTTPS before requesting credentials.
 
 ## Proxy on another host
 
-Publish the monitor web port on the private IP of the RoamWatch host only. Route to that IP and restrict access to the proxy's IP with firewall rules for Docker-published ports. Keep the HTTP hop on a trusted link or in an encrypted tunnel.
+Publish the monitor web port on the private IP of the RoamWatch host only. Route to that IP and restrict access to the proxy's IP with firewall rules for Docker-published ports. Use an encrypted tunnel if the upstream hop crosses an untrusted network.
 
 ## Dedicated Caddy instance or DSM reverse proxy
 
 For the included Caddy instance, set `ROAMWATCH_HOSTNAME`, `ROAMWATCH_HTTPS_BIND_IP` and, if needed, `ROAMWATCH_HTTPS_PORT`, then add `-f compose.https.yaml`. Remove the direct monitor web mapping. The example uses Caddy's local CA. Install only the public CA certificate on clients and keep the Caddy data volume private.
 
 For the DSM reverse proxy, serve HTTPS under a hostname covered by your certificate and forward to `http://127.0.0.1:8080`. Set `MONITOR_LAN_IP=127.0.0.1` and check its actual reachability from the LAN. Docker versions before 28 can expose ports published to loopback to devices in the same Layer-2 network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+## Verify the setup
+
+From a client on the allowed network, check the dashboard and the Observer route. Replace the example hostname and username. The `--user` check prompts for the password.
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' https://roamwatch.home.arpa/
+curl -sS -o /dev/null -w '%{http_code}\n' --user admin https://roamwatch.home.arpa/
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://roamwatch.home.arpa/api/observer
+```
+
+With the included Traefik and Caddy examples the expected codes are `401`, `200` and `404`. Also check that port 8080 is unreachable directly from a regular LAN client and that AP telemetry and syslog continue to arrive. Keep proxy access logs private and avoid recording authorization headers.

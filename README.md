@@ -22,13 +22,13 @@ chmod 755 config
 openssl rand -hex 24
 ```
 
-Set `WEB_PASSWORD` in `.env` to the generated value. Set `MONITOR_LAN_IP` to a Docker host address reachable by your browser and APs. It defaults to loopback for local access. The monitor runs as UID 10001 and needs read access to the mounted configuration.
+Set `WEB_PASSWORD` in `.env` to the generated value. `MONITOR_LAN_IP` defaults to loopback for local access. If APs send syslog directly to the monitor, use a host address reachable from the APs and follow the reverse proxy guide to keep the web port private. The monitor runs as UID 10001 and needs read access to the mounted configuration.
 
 ```sh
 docker compose up -d --build
 ```
 
-Open `http://<MONITOR_LAN_IP>:8080` and sign in with `WEB_USER` and `WEB_PASSWORD`. Keep the endpoints on a trusted network. Use HTTPS through a reverse proxy for browser access across an untrusted network.
+For a local test, open `http://127.0.0.1:8080` on the Docker host with the default binding. For regular browser access, put the dashboard behind an HTTPS reverse proxy such as Traefik or Caddy and keep port 8080 private. Sign in with `WEB_USER` and `WEB_PASSWORD` through the HTTPS URL. [Reverse proxy setup](docs/https.md)
 
 Run on each AP with the actual receiver address and TCP port. The addresses in this guide are reserved for documentation.
 
@@ -122,6 +122,7 @@ Open **AP telemetry** and select **Deploy telemetry** or **Deploy to all APs**. 
 - **Access points** shows known radios, channels, and reported AP channel widths. **Statistics** summarizes observed BSS changes, FT events, and diagnostic logs.
 - **AP telemetry** shows the last agent report and its reporting status in the deployment table, including APs that have yet to be enrolled. Select an AP name to open its filtered logs.
 - For client identity, copy `config/fritzboxes.example.json` to `config/fritzboxes.json` and configure the router URL, TR-064 user, and password file. Make the relevant files readable by UID 10001. Optional per-router SSID scopes keep lookups associated with their network.
+- **AP telemetry → FRITZ!Box TR-064** shows the result of the last check and the last successful refresh for each configured router. For an access denial, check the router's TR-064 credentials and user permissions. For a timeout or unreachable router, check connectivity from the monitor and whether TR-064 is enabled. Restart the monitor after editing `fritzboxes.json`.
 
 ## Configuration and upgrades
 

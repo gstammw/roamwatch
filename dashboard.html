@@ -86,6 +86,10 @@ button.roam-shortcut:hover{background:#d5e9ff}
 .deploy-setup summary{cursor:pointer;font-weight:650}.deploy-setup li{margin:.45rem 0}
 .deploy-setup pre{overflow-x:auto;padding:.5rem .7rem;background:#f5f8fc;border-radius:.3rem}
 .deploy-setup h3{font-size:.95rem;margin:.8rem 0 .4rem}
+.fritz-status{margin:.8rem 0 1rem}
+.fritz-status h3{font-size:.95rem;margin:0 0 .3rem}
+.fritz-status ul{margin:.3rem 0;padding-left:1.2rem;overflow-wrap:anywhere}
+.fritz-status li+li{margin-top:.4rem}
 .client-sort{display:block;width:100%;border:0;background:transparent;color:inherit;padding:0;text-align:left}
 .client-sort:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 .sort-direction{display:inline-block;min-width:1ch;margin-left:.2rem}
@@ -224,6 +228,11 @@ None — no individual pairwise cipher indicated.
 <p id="deploy-updates" class="badge update-available" hidden></p>
 <p class="muted" id="deploy-feedback" role="status"></p>
 </div>
+<aside class="fritz-status" aria-labelledby="fritz-title">
+<h3 id="fritz-title">FRITZ!Box TR-064</h3>
+<p class="muted" id="fritz-summary">Loading integration status…</p>
+<ul id="fritz-routers" hidden></ul>
+</aside>
 <div class="scroll telemetry-scroll card-table"><table role="table" aria-labelledby="deploy-title">
 <thead><tr><th scope="col">Access point</th><th scope="col">Running version</th><th scope="col" title="Most recent telemetry-agent report">Last report</th><th scope="col">Deployment status</th><th scope="col">Action</th></tr></thead>
 <tbody id="deploy-targets" role="rowgroup"></tbody>
@@ -661,6 +670,31 @@ function showAgentVersion(parent, version, fallback) {
     const value = addText(parent, 'span', version ? version.slice(0, 12) : fallback, version ? 'mono' : 'muted');
     if (version) value.title = version;
 }
+function showFritzStatus({configuration_error = false, routers = []} = {}) {
+    const summary = field('fritz-summary');
+    const list = field('fritz-routers');
+    summary.hidden = !configuration_error && routers.length > 0;
+    summary.className = configuration_error ? 'warning' : 'muted';
+    summary.textContent = configuration_error ? 'Check the FRITZ!Box configuration file.' : 'Not configured';
+    list.hidden = routers.length === 0;
+    list.replaceChildren();
+    const labels = {
+        ok: 'Connected', pending: 'Awaiting first check', access_denied: 'Authentication or access denied',
+        timeout: 'Timed out', unreachable: 'Unreachable', tls_error: 'TLS validation failed',
+        configuration_error: 'Check the password or CA file', http_error: 'HTTP error',
+        invalid_response: 'Invalid TR-064 response'
+    };
+    for (const router of routers) {
+        const row = addText(list, 'li', router.router + ' · ');
+        const label = (labels[router.state] ?? 'Unknown status') + (router.http_status ? ` (HTTP ${router.http_status})` : '');
+        const tone = {ok: 'reporting', pending: 'unreported'}[router.state] ?? 'overdue';
+        addText(row, 'span', label, 'badge ap-health-' + tone);
+        if (router.checked_at) {
+            const lastSuccess = router.last_success ? formatDate(router.last_success) : 'None yet';
+            addText(row, 'span', `Last check ${formatDate(router.checked_at)} · Last success ${lastSuccess}`, 'secondary');
+        }
+    }
+}
 function showDeployments(status) {
     const targets = status.targets ?? [];
     const inventory = status.access_points ?? targets.map(ap => ({
@@ -671,6 +705,7 @@ function showDeployments(status) {
     if (signature === deploymentSignature) return;
     const firstLoad = !deploymentSignature;
     deploymentSignature = signature;
+    showFritzStatus(status.fritzbox);
     field('deploy-controls').hidden = !status.enabled;
     const setup = field('deploy-setup');
     setup.hidden = !status.enabled;
@@ -779,6 +814,9 @@ async function refreshDeployments() {
     } catch (error) {
         deploymentSignature = '';
         field('deploy-worker').textContent = error.message;
+        field('fritz-summary').hidden = false;
+        field('fritz-summary').textContent = 'Could not load integration status.';
+        field('fritz-routers').hidden = true;
     } finally {
         refreshingDeployments = false;
     }
