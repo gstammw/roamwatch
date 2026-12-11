@@ -27,7 +27,8 @@ LOCAL_FILES = re.compile(
     r"\.password|\.sqlite[^/]*|\.db(?:-wal|-shm|-journal)?|\.log(?:\..*)?|~))$",
     re.IGNORECASE,
 )
-SOURCE_ARCHIVE = re.compile(r"sources/(?:libubox-|ubus-|usteer-)[^/]+\.tar\.zst|sources/openssh-[^/]+\.tar\.gz")
+# Keep the exact former OpenSSH archive valid when checking older commits.
+SOURCE_ARCHIVE = re.compile(r"sources/(?:libubox-|ubus-|usteer-)[^/]+\.tar\.zst|sources/openssh-10\.6p2\.tar\.gz")
 ARCHIVE = re.compile(r"\.(?:tar(?:\.gz|\.zst)?|tgz|gz|zst|zip|bundle|7z|xz|bz2)$", re.IGNORECASE)
 KEY_OR_TOKEN = re.compile(
     rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|PuTTY-User-Key-File-\d+:|"

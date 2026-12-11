@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake libjson-c-dev libpcap-dev libssl-dev patch zlib1g-dev zstd
+    build-essential cmake libjson-c-dev libpcap-dev patch zstd
 COPY sources/ /sources/
 WORKDIR /src
 RUN set -eux; \
@@ -26,20 +26,16 @@ RUN set -eux; \
     cmake -S usteer -B usteer/build; \
     cmake --build usteer/build --target usteerd --parallel 2; \
     install -m 0755 usteer/build/usteerd /usr/local/sbin/usteerd
-RUN set -eux; \
-    mkdir openssh; \
-    tar -xzf /sources/openssh-10.6p2.tar.gz -C openssh --strip-components=1; \
-    cd openssh; \
-    ./configure --without-pam --without-kerberos5 --without-libedit --without-zstd; \
-    make -j2 ssh; \
-    install -m 0755 ssh /usr/local/bin/ssh
-
 FROM python:3.12-slim-trixie
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update && apt-get install -y --no-install-recommends libjson-c5 libssl3t64 zlib1g \
+RUN printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie-backports main' \
+        > /etc/apt/sources.list.d/trixie-backports.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libjson-c5 libssl3t64 zlib1g openssh-client/trixie-backports \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/lib/*.so* /usr/local/lib/
-COPY --from=build /usr/local/bin/ubus /usr/local/bin/ssh /usr/local/bin/
+COPY --from=build /usr/local/bin/ubus /usr/local/bin/
 COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /usr/local/sbin/
 COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
 RUN ldconfig && chmod 644 /usr/share/doc/roamwatch/*

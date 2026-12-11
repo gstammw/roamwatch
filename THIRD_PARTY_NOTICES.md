@@ -7,6 +7,6 @@ The source archives and their SHA-256 checksums are in [sources](sources). The D
 | libubox `7dd12784` | [OpenWrt libubox](https://github.com/openwrt/libubox/tree/7dd12784) · [Copyright](licenses/libubox-copyright.txt) |
 | ubus `24864e78` | [OpenWrt ubus](https://github.com/openwrt/ubus/tree/24864e78) · [Copyright](licenses/ubus-copyright.txt) · [LGPL-2.1 text](licenses/LGPL-2.1.txt) |
 | usteer `1d6524c6` | [OpenWrt usteer](https://github.com/openwrt/usteer/tree/1d6524c6) · [GPL-2.0 text](licenses/GPL-2.0.txt) |
-| OpenSSH portable `10.6p2` | [Release and checksum](https://www.openssh.org/txt/release-10.6p2) · [Upstream licence](licenses/openssh-LICENCE.txt) |
+| OpenSSH client | [Debian Trixie Backports package and source](https://packages.debian.org/trixie-backports/openssh-client) · Package copyright in `/usr/share/doc/openssh-client/copyright` in the observer image |
 
 The local ubus compatibility patch and usteer station-age patch follow the upstream terms of their affected files. An optional local MAC-vendor index can be generated from the IEEE Registration Authority data. [Vendor guide](data/README.md)

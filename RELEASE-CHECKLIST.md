@@ -1,7 +1,7 @@
 # Release checklist
 
 - [x] Restore the Synology and standard Compose profiles and the ubus kernel fallback.
-- [x] Restore the Debian 13 base and the checksum-verified OpenSSH client.
+- [x] Use the Debian 13 base and install the OpenSSH client from Debian Trixie Backports.
 - [x] Review the UI, telemetry enrollment, syslog limits and Traefik and Caddy profiles against the documented candidate.
 - [x] Record Gunther Stammwitz as the copyright holder of the original project and record the commercial licensing contact.
 - [x] Apply PolyForm Noncommercial 1.0.0 to the original project code and retain the upstream terms and notices.

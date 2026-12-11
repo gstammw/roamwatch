@@ -40,4 +40,4 @@ python3 scripts/check-source.py --history HEAD
 
 The checks report file paths and the type of finding. They examine the Git objects, so untracked installation files are neither read nor sent by the check. The checks cover known local filenames, bundled artifacts and common credential patterns. Continue to review the staged diff for any site-specific data.
 
-The Docker build has a separate input allowlist in `.dockerignore`. When updating bundled OpenWrt or OpenSSH code, update both its checked source list and that allowlist.
+The Docker build has a separate input allowlist in `.dockerignore`. When updating bundled OpenWrt code, update both its checked source list and that allowlist.

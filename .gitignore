@@ -19,7 +19,6 @@ __pycache__/
 *.tar.gz
 *.tar.zst
 !/sources/*.tar.zst
-!/sources/openssh-10.6p2.tar.gz
 /config/*
 !/config/access-points.example.json
 !/config/fritzboxes.example.json
