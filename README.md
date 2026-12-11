@@ -7,6 +7,14 @@ RoamWatch is a self-hosted dashboard for OpenWrt access points. It collects TCP 
 - Optionally install an AP telemetry agent for link rates, throughput, channel width, and negotiated Wi-Fi security.
 - Optionally use FRITZ!Box TR-064 to resolve hostnames and IP addresses. Last-known identities are labeled in the UI.
 
+## Screenshots
+
+These views were captured from RoamWatch using anonymized example data.
+
+![Live clients with Wi-Fi security, link rates, throughput, signal and a roaming shortcut](docs/screenshots/live-clients.png)
+
+[Roaming and logs](docs/screenshots/roaming-and-logs.png) · [Station details and roaming targets](docs/screenshots/station-details.png) · [Access points](docs/screenshots/access-points.png) · [Statistics](docs/screenshots/statistics.png) · [AP telemetry](docs/screenshots/ap-telemetry.png)
+
 ## Requirements
 
 - Linux with Docker Engine and Docker Compose 2.36 or newer.
@@ -159,4 +167,4 @@ For an existing installation, bring your `.env`, `config/`, `deploy-ssh/`, Compo
 
 ## Credits and sources
 
-See [third-party notices](THIRD_PARTY_NOTICES.md) and the [licensing proposal](LICENSING.md). Use the [Synology upgrade guide](docs/upgrade-security-candidate.md) for the prebuilt images or [HTTPS](docs/https.md) for a reverse proxy.
+RoamWatch is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE). See [licensing and commercial use](LICENSING.md) and the [third-party notices](THIRD_PARTY_NOTICES.md). Use the [Synology guide](docs/synology.md) for DSM or [HTTPS](docs/https.md) for a reverse proxy.

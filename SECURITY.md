@@ -1,6 +1,6 @@
 # Security policy
 
-For a vulnerability, use private vulnerability reporting once enabled in the RoamWatch repository. Include the version and steps to reproduce it. Remove credentials, private SSH keys and client identifiers from attachments.
+For a vulnerability, use **Report a vulnerability** in the GitHub Security tab when available. You can also send a confidential report to [gstammw@gmx.net](mailto:gstammw@gmx.net). Include the version and steps to reproduce it. Remove credentials, private SSH keys and client identifiers from attachments.
 
 - Put the dashboard behind an HTTPS reverse proxy and limit access to the management LAN or a VPN. Keep port 8080 private and block `/api/observer` at the proxy. Use separate random values for `WEB_PASSWORD` and `OBSERVER_TOKEN`. [Reverse proxy setup and checks](docs/https.md)
 - HTTP Basic Auth grants full dashboard access through one shared account. Use it for a private installation with trusted administrators. An identity-aware proxy can add individual accounts, MFA and access logging when several people need access. Every user who reaches the dashboard with the RoamWatch credentials has the same permissions.

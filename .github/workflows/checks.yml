@@ -46,5 +46,24 @@ jobs:
       - uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
         with:
           image: roamwatch-${{ matrix.service }}:check
+          output-format: json
+          output-file: grype-results.json
           severity-cutoff: high
-          fail-build: true
+          fail-build: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: grype-${{ matrix.service }}
+          path: grype-results.json
+          if-no-files-found: error
+      - name: Enforce image severity threshold
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+
+          report = json.loads(Path('grype-results.json').read_text())
+          counts = Counter(match['vulnerability']['severity'].lower() for match in report['matches'])
+          print('Severity counts:', dict(sorted(counts.items())))
+          raise SystemExit(int(bool(counts['high'] or counts['critical'])))
+          PY

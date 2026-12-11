@@ -12,6 +12,14 @@ CONFIG_EXAMPLES = {
     "config/fritzboxes.example.json",
     "config/sites.example.json",
 }
+SCREENSHOTS = {
+    "docs/screenshots/access-points.png",
+    "docs/screenshots/ap-telemetry.png",
+    "docs/screenshots/live-clients.png",
+    "docs/screenshots/roaming-and-logs.png",
+    "docs/screenshots/station-details.png",
+    "docs/screenshots/statistics.png",
+}
 LOCAL_DIRS = {".ssh", "deploy-ssh", "secrets", "backups", "instance"}
 LOCAL_FILES = re.compile(
     r"^(?:\.env(?:\..*)?|\.envrc|.+\.env|id_(?:dsa|ecdsa|ed25519|rsa).*|known_hosts.*|authorized_keys.*|\.htpasswd|"
@@ -67,8 +75,10 @@ def file_problem(name, mode, oid, manifest):
         return None
 
     data = git("cat-file", "blob", oid)
+    if name in SCREENSHOTS and data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
     if b"\0" in data:
-        return "binary file outside the documented source archives"
+        return "binary file outside the approved source archives or screenshots"
     if KEY_OR_TOKEN.search(data):
         return "private key or access token pattern"
     for match in CREDENTIAL.finditer(data):

@@ -92,3 +92,11 @@ dc exec -T observer ubus call usteer remote_info
 Open `http://NAS_LAN_IP:8080` and check **Live clients** and **AP telemetry**. On an OpenWrt AP run `logger -t roamwatch 'Synology syslog test'` and look for the message under **Roaming and logs → All logs**. Test the observer address from an AP in VLAN 37. Linux macvlan isolates the host's parent interface from its child, so testing from DSM itself can fail even when the APs can reach the observer. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
 
 For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](upgrade-security-candidate.md) and [HTTPS](https.md).
+
+For a repeatable check of an already running installation, run this from the source checkout. Add the same optional Compose files and `--env-file` used to start the NAS stack.
+
+```sh
+sh scripts/check-synology.sh
+```
+
+The check validates Compose, calls the observer's usteer socket, tests monitor authentication and requires a fresh snapshot. To verify the AP-to-NAS syslog path as well, run `logger -t roamwatch 'Synology syslog test'` on an AP and confirm that the message appears in **Roaming and logs → All logs**.
