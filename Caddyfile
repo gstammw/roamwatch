@@ -1,0 +1,7 @@
+{$ROAMWATCH_HOSTNAME} {
+	tls internal
+	encode zstd gzip
+	@observer path /api/observer /api/observer/*
+	respond @observer 404
+	reverse_proxy monitor:8080
+}

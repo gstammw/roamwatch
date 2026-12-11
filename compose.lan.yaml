@@ -1,0 +1,12 @@
+services:
+  monitor:
+    ports: !reset []
+    networks:
+      monitor_lan:
+        interface_name: lan
+        ipv4_address: ${MONITOR_CONTAINER_IP:?MONITOR_CONTAINER_IP setzen}
+
+networks:
+  monitor_lan:
+    external: true
+    name: ${MONITOR_DOCKER_NETWORK:?MONITOR_DOCKER_NETWORK setzen}

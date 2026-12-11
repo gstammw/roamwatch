@@ -1,0 +1,34 @@
+services:
+  monitor:
+    environment:
+      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
+      OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
+      OBSERVER_ACTION_MAX_AGE_SECONDS: ${OBSERVER_ACTION_MAX_AGE_SECONDS:-15}
+      ROAM_CANDIDATE_MAX_AGE_SECONDS: ${ROAM_CANDIDATE_MAX_AGE_SECONDS:-30}
+
+  observer:
+    build:
+      context: .
+      dockerfile: Dockerfile.observer
+    restart: unless-stopped
+    init: true
+    depends_on: [monitor]
+    environment:
+      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
+      USTEER_INTERFACE: ${OBSERVER_INTERFACE:-management}
+      USTEER_IPV6: ${USTEER_IPV6:-0}
+      OBSERVER_INTERVAL: ${OBSERVER_INTERVAL:-3}
+      OBSERVER_IP: ${OBSERVER_IP:-${OBSERVER_VLAN37_IP:-}}
+      OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-0}
+      OBSERVER_SYSLOG_ALLOWED_SOURCES: ${OBSERVER_SYSLOG_ALLOWED_SOURCES:-}
+      SYSLOG_MAX_CONNECTIONS: ${SYSLOG_MAX_CONNECTIONS:-128}
+    networks:
+      backend: {}
+      observer_net:
+        interface_name: ${OBSERVER_INTERFACE:-management}
+        ipv4_address: ${OBSERVER_IP:-${OBSERVER_VLAN37_IP:-}}
+
+networks:
+  observer_net:
+    external: true
+    name: ${OBSERVER_DOCKER_NETWORK:-${VLAN37_DOCKER_NETWORK:-wlan-observer}}

@@ -1,0 +1,11 @@
+services:
+  monitor:
+    networks:
+      proxy:
+        aliases:
+          - "${ROAMWATCH_PROXY_ALIAS:-roamwatch-monitor}"
+
+networks:
+  proxy:
+    external: true
+    name: "${ROAMWATCH_PROXY_NETWORK:?Set ROAMWATCH_PROXY_NETWORK in .env}"

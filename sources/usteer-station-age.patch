@@ -1,0 +1,10 @@
+--- a/ubus.c
++++ b/ubus.c
+@@ -55,6 +55,7 @@
+ 			_cur_n = blobmsg_open_table(&b, usteer_node_name(si->node));
+ 			blobmsg_add_u8(&b, "connected", si->connected);
+ 			blobmsg_add_u32(&b, "signal", si->signal);
++			blobmsg_add_u64(&b, "seen_ms", current_time - si->seen);
+ 			blobmsg_close_table(&b, _cur_n);
+ 		}
+ 		blobmsg_close_table(&b, _s);

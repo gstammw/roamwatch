@@ -1,0 +1,9 @@
+# Use with compose.synology.yaml or compose.yaml + compose.observer.yaml.
+# Load the matching image archive into this Docker daemon first.
+services:
+  monitor:
+    image: roamwatch-monitor:2026-12-11
+    pull_policy: never
+  observer:
+    image: roamwatch-observer:2026-12-11
+    pull_policy: never

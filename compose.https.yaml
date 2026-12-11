@@ -1,0 +1,20 @@
+services:
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - monitor
+    environment:
+      ROAMWATCH_HOSTNAME: ${ROAMWATCH_HOSTNAME:-roamwatch.home.arpa}
+    ports:
+      - "${ROAMWATCH_HTTPS_BIND_IP:?Set ROAMWATCH_HTTPS_BIND_IP in .env}:${ROAMWATCH_HTTPS_PORT:-443}:443/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - roamwatch-tls-data:/data
+      - roamwatch-tls-config:/config
+    networks:
+      - backend
+
+volumes:
+  roamwatch-tls-data:
+  roamwatch-tls-config:

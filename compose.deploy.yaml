@@ -1,0 +1,10 @@
+services:
+  monitor:
+    environment:
+      TELEMETRY_DEPLOY: "1"
+  observer:
+    environment:
+      TELEMETRY_DEPLOY: "1"
+      TELEMETRY_INTERVAL: ${TELEMETRY_INTERVAL:-8}
+    volumes:
+      - ./deploy-ssh:/run/deploy-ssh:ro

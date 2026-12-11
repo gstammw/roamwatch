@@ -1,0 +1,13 @@
+http:
+  routers:
+    roamwatch:
+      rule: "Host(`roamwatch.home.arpa`) && !Path(`/api/observer`) && !PathPrefix(`/api/observer/`)"
+      entryPoints:
+        - websecure
+      service: roamwatch
+      tls: {}
+  services:
+    roamwatch:
+      loadBalancer:
+        servers:
+          - url: "http://roamwatch-monitor:8080"

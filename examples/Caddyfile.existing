@@ -1,0 +1,6 @@
+roamwatch.home.arpa {
+	tls internal
+	@observer path /api/observer /api/observer/*
+	respond @observer 404
+	reverse_proxy http://roamwatch-monitor:8080
+}

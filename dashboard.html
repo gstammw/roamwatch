@@ -1,0 +1,1216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoamWatch for OpenWrt</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#1e293b;background:#f6f8fb;line-height:1.45}
+body{margin:0} header{background:#122138;color:#fff;padding:1.2rem max(1.2rem,calc((100vw - 1320px)/2))}
+h1,h2,p{margin:0}h1{font-size:1.5rem} h2{font-size:1.12rem}
+main{max-width:1320px;margin:auto;padding:1.2rem}
+section{margin:0 0 1.1rem;background:#fff;border:1px solid #dce4ed;border-radius:.55rem;padding:1rem}
+.muted{color:#52627a}.warning{color:#8a420b}.topline{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
+form{display:flex;align-items:end;flex-wrap:wrap;gap:.7rem;margin:.85rem 0}
+label{display:grid;gap:.2rem;font-size:.85rem;font-weight:600} input,select,button{font:inherit;padding:.38rem .55rem;border:1px solid #a6b5c8;border-radius:.3rem;background:white;color:inherit}
+button{cursor:pointer}button.primary{background:#174d86;color:#fff;border-color:#174d86}
+button:disabled{cursor:default;opacity:.55}
+button.link,a.log-link{border:0;background:transparent;color:#165389;padding:0;text-align:left;text-decoration:underline;text-underline-offset:.15em}
+.ap-health-reporting{color:#145238;background:#dbf2e6}
+.ap-health-overdue{color:#921f27;background:#fde8e9}
+.ap-health-unreported{color:#435167;background:#eaf0f7}
+#source{margin:0 0 .65rem;font-size:.88rem}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse} th,td{padding:.4rem .55rem;border-bottom:1px solid #e4eaf1;text-align:left;vertical-align:top}
+th{font-size:.8rem;color:#40516b;background:#f5f8fc} td{font-size:.88rem}
+tr:last-child td{border-bottom:0}.nowrap{white-space:nowrap}.mono{font-family:ui-monospace,monospace}
+.live-scroll,.log-scroll{overflow:visible}
+:is(.live-scroll,.log-scroll) table{border-collapse:separate;border-spacing:0}
+:is(.live-scroll,.log-scroll) thead th{position:sticky;top:0;z-index:1}
+:is(.live-scroll,.log-scroll) tbody td{overflow-wrap:anywhere}
+@media(max-width:69rem){.log-scroll{overflow:auto;max-height:70svh}}
+.log-scroll table{table-layout:fixed;min-width:64rem}
+.log-time-col{width:11rem}
+.log-ap-col{width:11.5%}
+.log-ssid-col{width:9.5%}
+.log-client-col{width:21%}
+.log-event-col{width:8.25rem}
+.log-comment-col{width:14%}
+.log-client :is(.log-ip,.mono){white-space:nowrap}
+.radio-group{margin-top:1rem}.radio-group h3{font-size:1rem;margin:0 0 .35rem}
+.radio-scroll table{min-width:38rem}
+.security{min-width:7rem}
+.log-comment{white-space:normal}
+.multiple-reports summary{color:#765012;cursor:pointer;font-size:.78rem}
+.report-list{margin:.25rem 0;padding-left:1.2rem}
+@media(prefers-color-scheme:dark){.multiple-reports summary{color:#ffca82}}
+.badge{display:inline-block;border-radius:.2rem;background:#eaf0f7;padding:.05rem .36rem;font-weight:650}
+.ft{color:#145238;background:#dbf2e6}.msg{overflow-wrap:anywhere}
+.update-available{color:#713b06;background:#ffefcd}
+#deploy-updates[hidden],#deploy-controls[hidden]{display:none}
+.tabs{display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:1rem}
+.tabs a{color:inherit;text-decoration:none;padding:.4rem .65rem;border-radius:.35rem}
+.tabs a[aria-current=page]{background:#174d86;color:white}
+.secondary{display:block;color:#52627a;font-size:.78rem;overflow-wrap:anywhere}
+.hostname{display:block;font-weight:600;overflow-wrap:anywhere}
+.station-link{display:block;margin-top:.2rem;font-size:.78rem}
+.ap-heading{display:flex;align-items:center;flex-wrap:wrap;gap:.2rem .4rem}
+button.roam-shortcut{display:inline-flex;align-items:center;gap:.22rem;min-height:1.5rem;min-width:1.75rem;
+    border-color:#82a8cf;background:#e9f3ff;color:#164777;padding:0 .32rem;font-size:.78rem;line-height:1.25}
+.roam-shortcut .roam-icon{font-size:1rem}
+button.roam-shortcut:hover{background:#d5e9ff}
+.station-dialog{max-width:min(34rem,calc(100vw - 2rem));max-height:85vh;overflow:auto;border:1px solid #a6b5c8;border-radius:.55rem;padding:1rem;color:inherit;background:#fff}
+.station-dialog::backdrop{background:#12213888}
+.station-dialog dl{display:grid;grid-template-columns:minmax(8rem,max-content) minmax(0,1fr);gap:.35rem .75rem;margin:.8rem 0}
+.station-dialog dl[hidden]{display:none}
+.live-column-filter{display:block;width:100%;box-sizing:border-box;margin-top:.25rem;font-size:.76rem;padding:.2rem .32rem}
+.live-compact-controls{display:none}
+.telemetry-scroll time{white-space:nowrap}
+.telemetry-scroll td{overflow-wrap:anywhere}
+.station-dialog dd{margin:0;overflow-wrap:anywhere}.station-dialog form{margin:0}
+.roam-controls{margin-top:1rem;border-top:1px solid #a6b5c8;padding-top:.75rem}
+.roam-controls select{width:100%;min-width:0}
+.roam-controls .deploy-actions{margin:.45rem 0}
+.rate-grid{display:grid;grid-template-columns:max-content max-content;gap:.12rem .5rem;font-variant-numeric:tabular-nums}
+.rate-grid > :nth-child(even){text-align:right}
+.meter{display:flex;align-items:center;gap:.5rem;white-space:nowrap;font-variant-numeric:tabular-nums}
+.track{width:74px;height:8px;background:#e8edf4;border-radius:8px;overflow:hidden}
+.track span{display:block;height:100%;border-radius:inherit}
+.strong{background:#168250;width:100%}.medium{background:#ae8300;width:80%}.fair{background:#c46615;width:60%}.weak{background:#d34447;width:40%}.critical{background:#892638;width:20%}
+.stats-note{margin:.5rem 0;color:#52627a;font-size:.83rem}
+.stats-group{margin-top:1.1rem}.stats-group h3{font-size:1rem;margin:0 0 .4rem}
+.stats-group th,.stats-group td{white-space:nowrap}
+.stats-group :is(th,td):not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
+.deploy-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem;margin:.6rem 0}
+.deploy-result{display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.2rem}
+.deploy-setup{margin-top:1rem;border-top:1px solid #dce4ed;padding-top:.7rem}
+.deploy-setup summary{cursor:pointer;font-weight:650}.deploy-setup li{margin:.45rem 0}
+.deploy-setup pre{overflow-x:auto;padding:.5rem .7rem;background:#f5f8fc;border-radius:.3rem}
+.deploy-setup h3{font-size:.95rem;margin:.8rem 0 .4rem}
+.client-sort{display:block;width:100%;border:0;background:transparent;color:inherit;padding:0;text-align:left}
+.client-sort:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.sort-direction{display:inline-block;min-width:1ch;margin-left:.2rem}
+.client-sort:hover .sort-direction:empty::after,.client-sort:focus-visible .sort-direction:empty::after{content:'↕'}
+.redeploy-options{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+@media(hover:hover){.redeploy-options .redeploy{opacity:0;pointer-events:none}
+.redeploy-options:hover .redeploy,.redeploy-options:focus-within .redeploy{opacity:1;pointer-events:auto}}
+@media(prefers-color-scheme:dark){:root{background:#121921;color:#e0e7f0}header,section{background:#192435;border-color:#40516a}
+.station-dialog{background:#192435;border-color:#40516a}
+button.roam-shortcut{border-color:#628ebd;background:#203b57;color:#c2dfff}
+button.roam-shortcut:hover{background:#2c4f74}
+.muted,th{color:#b3c3d7}.warning{color:#ffbc72} input,select,button,th,.ap,.badge{background:#243247;color:#e0e7f0}
+button.link,a.log-link{color:#9ac6fa} th,td{border-color:#38485e}.ft{color:#a8e7c6;background:#214b3c}
+.ap-health-reporting{color:#a8e7c6;background:#214b3c}
+.ap-health-overdue{color:#ffb5ba;background:#542935}
+.ap-health-unreported{color:#c9d4e5;background:#344258}
+.update-available{color:#ffdb99;background:#583c17}
+.secondary,.stats-note{color:#b3c3d7}.track{background:#33455e}.deploy-setup pre{background:#243247}
+.strong{background:#54c891}.medium{background:#eaca4d}.fair{background:#ff9d53}.weak{background:#f27570}.critical{background:#ce5a76}}
+@media(max-width:62rem), (max-height:30rem) and (pointer:coarse){
+    .live-compact-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem .7rem;align-items:end;margin:.85rem 0}
+    .live-compact-controls select{margin:0;min-width:0;padding:.42rem .5rem}
+    .live-compact-controls button{justify-self:start}
+    .card-table{overflow:visible}
+    .card-table :is(table,tbody){display:block}
+    .card-table thead{display:none}
+    .card-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.6rem .8rem;
+        border:1px solid #dce4ed;border-radius:.45rem;margin-top:.6rem;padding:.7rem}
+    .card-table td{padding:0;border:0;min-width:0}
+    .card-table td:is(:first-child,[colspan]){grid-column:1/-1}
+    .card-table td.card-placeholder{display:none}
+    .card-table td[data-label]::before{content:attr(data-label);display:block;font-size:.76rem;font-weight:650;margin-bottom:.15rem}
+    .live-scroll .rate-grid{grid-template-columns:minmax(0,1fr) max-content;gap:.12rem .25rem}
+    .live-scroll .track{width:min(74px,36%)}
+    .live-scroll .log-link.mono{white-space:nowrap}
+}
+@media(prefers-color-scheme:dark){
+    .card-table tbody tr{border-color:#40516a}
+}
+</style>
+</head>
+<body>
+<header><h1>RoamWatch for OpenWrt</h1></header>
+<main>
+<nav class="tabs" aria-label="Monitor views">
+  <a href="#overview" id="overview-link" aria-current="page">Live clients</a>
+  <a href="#logs" id="logs-link">Roaming and logs</a>
+  <a href="#aps" id="aps-link">Access points</a>
+  <a href="#statistics" id="statistics-link">Statistics</a>
+  <a href="#telemetry" id="telemetry-link">AP telemetry</a>
+</nav>
+<p class="muted" id="source">Loading AP status…</p>
+<div id="overview">
+<section aria-labelledby="live-title">
+<div class="topline"><h2 id="live-title">Live clients</h2><p class="muted"><span id="live-state"></span><span id="live-filter-count"></span></p></div>
+<div class="live-compact-controls">
+  <label id="live-compact-ap">Access point</label>
+  <label id="live-compact-ssid">SSID</label>
+  <label>Sort by<select id="live-compact-sort" aria-label="Sort by"><option value="client">Client</option><option value="ap">Access point</option><option value="ssid">SSID</option><option value="freq">Frequency</option><option value="generation">Wi-Fi generation</option><option value="rate">Link rate</option><option value="signal">Signal</option></select></label>
+  <button type="button" id="live-compact-direction">Ascending ↑</button>
+</div>
+<div class="scroll live-scroll card-table"><table role="table" aria-labelledby="live-title" aria-describedby="live-state">
+<thead><tr>
+<th scope="col"><button type="button" class="client-sort" data-sort="client">Client<span class="sort-direction" aria-hidden="true"></span></button></th>
+<th scope="col" id="live-ap-heading" aria-sort="ascending" title="Deploy the telemetry agent to show the AP hostname once it reports. See the AP telemetry tab."><button type="button" class="client-sort" data-sort="ap">Access point<span class="sort-direction" aria-hidden="true">↑</span></button><select id="live-ap-filter" class="live-column-filter" aria-label="Filter live clients by access point"><option value="">All APs</option></select></th>
+<th scope="col" id="live-ssid-heading"><button type="button" class="client-sort" data-sort="ssid">SSID<span class="sort-direction" aria-hidden="true"></span></button><select id="live-ssid-filter" class="live-column-filter" aria-label="Filter live clients by SSID"><option value="">All SSIDs</option></select></th>
+<th scope="col"><button type="button" class="client-sort" data-sort="freq">Band / frequency<span class="sort-direction" aria-hidden="true"></span></button></th>
+<th scope="col" title="Wi-Fi generation, negotiated key management (AKM) and pairwise cipher. Sorts by Wi-Fi generation.
+
+Key management
+SAE / FT-SAE — WPA3-Personal. FT- denotes Fast Transition.
+SAE-EXT-KEY / FT-SAE-EXT-KEY — WPA3-Personal with extended keys.
+PSK / FT-PSK in RSN — WPA2-Personal.
+802.1X / FT-802.1X — Enterprise authentication.
+OWE — Enhanced Open.
+
+Pairwise ciphers
+CCMP-128 / CCMP-256 — AES-CCM with 128- or 256-bit keys.
+GCMP-128 / GCMP-256 — AES-GCM with 128- or 256-bit keys.
+TKIP / WEP-40 / WEP-104 — legacy ciphers.
+None — no individual pairwise cipher indicated.
+— means the AP did not report the value."><button type="button" class="client-sort" data-sort="generation">Wi-Fi / security<span class="sort-direction" aria-hidden="true"></span></button></th>
+<th scope="col" title="Rates are shown as download / upload. This column sorts by download link rate."><button type="button" class="client-sort" data-sort="rate">Rates ↓ / ↑<span class="sort-direction" aria-hidden="true"></span><span class="secondary">Mbit/s</span></button></th>
+<th scope="col"><button type="button" class="client-sort" data-sort="signal">Signal<span class="sort-direction" aria-hidden="true"></span></button></th>
+</tr></thead>
+<tbody id="clients" role="rowgroup"></tbody>
+</table></div>
+</section>
+</div>
+<section id="logs" aria-labelledby="events-title" hidden>
+<div class="topline"><h2 id="events-title" tabindex="-1">Roaming and logs</h2>
+<span class="muted" id="events-state"></span>
+<label>Latest entries<select id="log-limit"><option>50</option><option>100</option><option selected>250</option><option>500</option></select></label></div>
+<form id="filters">
+<label>View<select name="mode"><option value="events">Wi-Fi events</option><option value="logs">All logs</option></select></label>
+<label>Access point<select name="ap" id="ap-select"><option value="">All APs</option></select></label>
+<label>SSID<select name="ssid" id="ssid-select"><option value="">All SSIDs</option></select></label>
+<label>Client MAC<input name="mac" list="client-macs" placeholder="aa:bb:cc:dd:ee:ff" size="18" spellcheck="false"></label>
+<label>Log text<input name="q" placeholder="e.g. hostapd" maxlength="200"></label>
+<label>From<input name="since" type="datetime-local"></label>
+<label>To<input name="until" type="datetime-local"></label>
+<button class="primary" type="submit">Filter</button><button type="reset">Reset</button>
+</form>
+<datalist id="client-macs"></datalist>
+<div class="scroll log-scroll"><table aria-labelledby="events-title" aria-describedby="events-state">
+<colgroup><col class="log-time-col"><col class="log-ap-col"><col class="log-ssid-col"><col class="log-client-col"><col class="log-event-col"><col><col class="log-comment-col"></colgroup>
+<thead><tr><th scope="col">Time</th><th scope="col">Access point</th><th scope="col">SSID</th><th scope="col">Client</th><th scope="col">Event</th><th scope="col">Message</th><th scope="col">Comment</th></tr></thead>
+<tbody id="events"></tbody>
+</table></div>
+</section>
+<section id="aps" aria-labelledby="radio-title" hidden>
+<div class="topline"><h2 id="radio-title">Access points</h2><p class="muted" id="radio-state">Loading radio data…</p></div>
+<div id="radio-groups"></div>
+</section>
+<section id="statistics" aria-labelledby="statistics-title" hidden>
+  <div class="topline">
+    <div><h2 id="statistics-title">Roaming statistics</h2><p class="muted" id="statistics-state" aria-live="polite"></p></div>
+    <label>Time window<select id="stats-hours"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option></select></label>
+  </div>
+  <p class="stats-note">A switch requires successive connections on different BSSs of the same known SSID within <span id="stats-roam-window">15 minutes</span>. FT connections are counted separately. The review list flags non-FT switches only where FT is known to be enabled, alongside driver and authentication messages.</p>
+  <div class="stats-group"><h3 id="stats-top-title">Top roamers</h3><div class="scroll"><table aria-labelledby="stats-top-title">
+    <thead><tr><th scope="col">Client</th><th scope="col">BSS switches</th><th scope="col">FT connections</th></tr></thead><tbody id="stats-top"></tbody>
+  </table></div></div>
+  <div class="stats-group"><h3 id="stats-issues-title">Clients to review</h3><div class="scroll"><table aria-labelledby="stats-issues-title">
+    <thead><tr><th scope="col">Client</th><th scope="col">Non-FT switches on FT SSIDs</th><th scope="col">Authentication response not acknowledged</th><th scope="col">Key installation errors</th></tr></thead><tbody id="stats-issues"></tbody>
+  </table></div></div>
+  <div class="stats-group"><h3 id="stats-ssids-title">By SSID</h3><div class="scroll"><table aria-labelledby="stats-ssids-title">
+    <thead><tr><th scope="col">SSID</th><th scope="col">Connections</th><th scope="col">FT connections</th><th scope="col">BSS switches</th><th scope="col">Non-FT switches</th></tr></thead><tbody id="stats-ssids"></tbody>
+  </table></div></div>
+</section>
+<section id="telemetry" aria-labelledby="deploy-title" hidden>
+<div class="topline"><h2 id="deploy-title">AP telemetry</h2><p class="muted" id="deploy-worker" role="status">Loading AP telemetry…</p></div>
+<div class="deploy-actions" id="deploy-controls" hidden>
+<p class="muted">Available version <span id="deploy-available-version">—</span></p>
+<button id="deploy-all" type="button" disabled>Deploy to all APs</button>
+<p id="deploy-updates" class="badge update-available" hidden></p>
+<p class="muted" id="deploy-feedback" role="status"></p>
+</div>
+<div class="scroll telemetry-scroll card-table"><table role="table" aria-labelledby="deploy-title">
+<thead><tr><th scope="col">Access point</th><th scope="col">Running version</th><th scope="col" title="Most recent telemetry-agent report">Last report</th><th scope="col">Deployment status</th><th scope="col">Action</th></tr></thead>
+<tbody id="deploy-targets" role="rowgroup"></tbody>
+</table></div>
+<details class="deploy-setup" id="deploy-setup" hidden>
+<summary>Set up access points <span class="muted" id="deploy-setup-count"></span></summary>
+<ol>
+  <li>On the Docker host, open the monitor project directory. Check that you can sign in as <code>root</code> on the AP and that its verified SSH host key is in <code>~/.ssh/known_hosts</code>.</li>
+  <li>Run the setup helper for a single AP, using its reachable SSH address and name.
+    <pre><code>python3 prepare-ap-telemetry-deploy.py &lt;AP-SSH-IP&gt; &lt;AP-NAME&gt;</code></pre>
+    If the observer uses a different AP address, supply the AP's management device with <code>--interface</code>. For a batch, define sites and access points in <code>config/sites.json</code> using <code>config/sites.example.json</code> as a template.
+    <pre><code>python3 prepare-ap-telemetry-deploy.py --site &lt;SITE&gt;</code></pre>
+    The helper registers a restricted key and approves the telemetry agent version and collector settings. Repeat enrollment when these settings or the agent change.
+  </li>
+  <li>For a VLAN-only AP, connect through a reachable AP that allows SSH forwarding.
+    <pre><code>ssh -J root@&lt;REACHABLE-AP-IP&gt; -o StrictHostKeyChecking=ask root@&lt;MANAGEMENT-IP&gt; uname -n
+python3 prepare-ap-telemetry-deploy.py &lt;MANAGEMENT-IP&gt; &lt;AP-NAME&gt; --jump &lt;REACHABLE-AP-IP&gt;</code></pre>
+    Compare the fingerprint before saving a new host key. Use <code>--host-key-ip</code> if the verified key is stored under a different IP.
+  </li>
+  <li>Once the AP is enrolled, select <strong>Deploy telemetry</strong> or use <strong>Deploy to all APs</strong> for the configured APs.</li>
+</ol>
+</details>
+</section>
+</main>
+<dialog class="station-dialog" id="station-dialog" aria-labelledby="station-title">
+<div class="topline"><h2 id="station-title">Station details</h2><form method="dialog"><button>Close</button></form></div>
+<p id="station-name" class="muted"></p>
+<p id="station-addresses" class="secondary" hidden></p>
+<dl id="station-fields"></dl>
+<p id="station-state" class="muted" role="status"></p>
+<div class="roam-controls">
+<label>Nearby access points<select id="roam-target"><option value="">Select a target</option></select></label>
+<p class="secondary" id="roam-candidates"></p>
+<div class="deploy-actions">
+<button type="button" id="roam-send" class="primary" disabled>Request roam</button>
+<button type="button" id="roam-refresh">Refresh candidates</button>
+</div>
+<p class="muted" id="roam-state" role="status"></p>
+</div>
+</dialog>
+<script>
+'use strict';
+const filters = document.querySelector('#filters');
+const timeFormat = new Intl.DateTimeFormat('en-GB', {dateStyle:'short', timeStyle:'medium'});
+const formatDate = seconds => timeFormat.format(new Date(seconds * 1000));
+const field = id => document.getElementById(id);
+let refreshingStatus = false;
+let logsRequest = 0;
+let pendingLogsKey = null;
+let eventsSignature = '';
+let logFilters = new URLSearchParams();
+let activeLogHash = null;
+let topologySignature = '';
+const logFilterNames = ['ap', 'ssid', 'mac', 'q', 'since', 'until'];
+let selectedView = 'overview';
+let statisticsRequest = 0;
+let refreshingDeployments = false;
+let deploymentSignature = '';
+let deploymentPending = false;
+let latestClients = null;
+let stationRequest = 0;
+const clientSortFields = {
+    client: client => client.hostname || client.mac,
+    ap: client => client.ap,
+    ssid: client => client.ssid,
+    freq: client => client.freq,
+    generation: client => {
+        const generations = ['Legacy', 'Wi-Fi 4', 'Wi-Fi 5', 'Wi-Fi 6', 'Wi-Fi 6+', 'Wi-Fi 7'];
+        const rank = generations.indexOf(client.wifi_security?.generation);
+        return rank < 0 ? null : rank;
+    },
+    rate: client => client.rates?.tx_rate,
+    signal: client => client.signal,
+};
+const clientSortButtons = [...document.querySelectorAll('.client-sort')];
+const compactLive = matchMedia('(max-width:62rem), (max-height:30rem) and (pointer:coarse)');
+const securitySort = document.querySelector('[data-sort="generation"]');
+securitySort.setAttribute('aria-description', securitySort.closest('th').title);
+const nameOrder = new Intl.Collator('en', {numeric:true, sensitivity:'base'});
+const clientSortStorage = 'wifi-monitor.live-client-sort';
+let clientSort = {key:'ap', direction:1};
+try {
+    const saved = localStorage.getItem(clientSortStorage);
+    if (saved) {
+        const [key, direction] = saved.split(':');
+        if (Object.hasOwn(clientSortFields, key) && ['1', '-1'].includes(direction)) {
+            clientSort = {key, direction:Number(direction)};
+        }
+    }
+} catch {}
+
+function addText(parent, tag, text, className='') {
+    const node = document.createElement(tag);
+    node.textContent = text ?? '—';
+    node.className = className;
+    parent.append(node);
+    return node;
+}
+function logsHash(params) {
+    const query = params.toString();
+    return '#logs' + (query ? '?' + query : '');
+}
+function focusedLink(container) {
+    const active = document.activeElement;
+    if (active?.tagName !== 'A' || !container.contains(active)) return null;
+    const href = active.getAttribute('href');
+    const index = [...container.querySelectorAll('a')].filter(link => link.getAttribute('href') === href).indexOf(active);
+    return {href, index};
+}
+function restoreLinkFocus(container, focused) {
+    if (!focused) return;
+    const links = [...container.querySelectorAll('a')].filter(link => link.getAttribute('href') === focused.href);
+    links[focused.index]?.focus({preventScroll:true});
+}
+function clientDetails(parent, client, {showMissing = false, inlineIPv4 = false} = {}) {
+    const addresses = client.addresses ?? [];
+    const ip = inlineIPv4 ? addresses.find(address => !address.includes(':')) : null;
+    if (client.hostname || ip) {
+        const heading = addText(parent, 'span', client.hostname || '', 'hostname');
+        if (ip) {
+            if (client.hostname) heading.append(' ');
+            addText(heading, 'span', client.hostname ? '(' + ip + ')' : ip, 'log-ip');
+            if (client.last_known) heading.title = 'Last known IPv4 address';
+        }
+    } else if (showMissing) addText(parent, 'span', 'Unknown hostname', 'secondary');
+    clientButton(parent, client.mac);
+    if (client.vendor || client.local_mac) {
+        addText(parent, 'span', client.vendor || 'Locally administered MAC', 'secondary');
+    } else if (showMissing) addText(parent, 'span', 'Unknown vendor', 'secondary');
+    if (inlineIPv4) return;
+    if (client.last_known && addresses.length) addText(parent, 'span', 'Last known IP', 'secondary');
+    else if (client.last_known && client.hostname) addText(parent, 'span', 'Last known hostname', 'secondary');
+    for (const ip of addresses) addText(parent, 'span', ip, 'secondary mono');
+    if (showMissing && !addresses.length) addText(parent, 'span', 'IP unavailable', 'secondary');
+}
+function clientButton(parent, mac) {
+    if (!mac) {
+        addText(parent, 'span', '—');
+        return;
+    }
+    const link = addText(parent, 'a', mac, 'log-link mono');
+    link.href = logsHash(new URLSearchParams({mac}));
+}
+function empty(table, text, cols) {
+    const td = addText(table.insertRow(), 'td', text, 'muted');
+    td.colSpan = cols;
+}
+function labelCardCells(row, labels) {
+    row.setAttribute('role', 'row');
+    for (const [index, cell] of [...row.cells].entries()) {
+        cell.setAttribute('role', 'cell');
+        if (labels[index]) cell.dataset.label = labels[index];
+    }
+}
+function frequencyInfo(freq) {
+    if (freq === 2484) return ['2.4 GHz', 14];
+    if (freq >= 2412 && freq <= 2472) return ['2.4 GHz', (freq - 2407) / 5];
+    if (freq >= 4910 && freq <= 4980) return ['5 GHz', (freq - 4000) / 5];
+    if (freq >= 5005 && freq <= 5895) return ['5 GHz', (freq - 5000) / 5];
+    if (freq === 5935) return ['6 GHz', 2];
+    if (freq >= 5955 && freq <= 7115) return ['6 GHz', (freq - 5950) / 5];
+    return [];
+}
+function band(freq, reportedChannel) {
+    if (!freq) return '—';
+    const [name, derivedChannel] = frequencyInfo(freq);
+    const channel = reportedChannel ?? derivedChannel;
+    return (name ? name + ' / ' : '') + freq + ' MHz' + (Number.isInteger(channel) ? ' (' + channel + ')' : '');
+}
+function signalMeter(parent, dbm) {
+    if (dbm === null) { addText(parent, 'span', '—'); return; }
+    const strengths = [[-60, 'strong', 'Strong'], [-67, 'medium', 'Medium'], [-73, 'fair', 'Fair'],
+        [-80, 'weak', 'Weak'], [-Infinity, 'critical', 'Very weak']];
+    const [, level, label] = strengths.find(([threshold]) => dbm >= threshold);
+    const meter = addText(parent, 'div', '', 'meter');
+    meter.title = label + ' · ' + dbm + ' dBm';
+    const track = addText(meter, 'span', '', 'track');
+    track.setAttribute('aria-hidden', 'true');
+    addText(track, 'span', '', level);
+    addText(meter, 'span', dbm + ' dBm');
+}
+function ratePair(down, up) {
+    if (down == null && up == null) return '—';
+    const rate = value => value == null ? '—' : value.toLocaleString('en-GB', {maximumFractionDigits:2});
+    return rate(down) + ' / ' + rate(up);
+}
+function channelWidth(parent, rates) {
+    const down = rates.tx_width ?? null;
+    const up = rates.rx_width ?? null;
+    const width = value => value == null ? '—' : value + ' MHz';
+    const label = down === up ? width(down) : '↓ ' + width(down) + ' · ↑ ' + width(up);
+    const line = addText(parent, 'span', 'Client width ' + label, 'secondary');
+    line.title = Object.keys(rates).length ?
+        'Channel width of the reported download and upload link rates. — means unavailable.' :
+        'No recent station telemetry for this client on this AP.';
+}
+function stationField(title, value) {
+    const fields = field('station-fields');
+    addText(fields, 'dt', title, 'muted');
+    addText(fields, 'dd', value ?? 'Not reported');
+}
+async function submitStationJob(payload, csrf) {
+    const response = await fetch('/api/station-details', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf},
+        body:JSON.stringify(payload)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
+    return '/api/station-details?' + new URLSearchParams({id:result.id});
+}
+async function showStationDetails(client, {roamOnly = false} = {}) {
+    const dialog = field('station-dialog');
+    const request = ++stationRequest;
+    const current = () => dialog.open && request === stationRequest;
+    const state = field('station-state');
+    const select = field('roam-target');
+    const send = field('roam-send');
+    const refresh = field('roam-refresh');
+    const feedback = field('roam-state');
+    const candidateState = field('roam-candidates');
+    const station = {mac:client.mac, node:client.node};
+    const infoUrl = '/api/station-details?' + new URLSearchParams(station);
+    let info, btm, reading = true, sending = false, refreshing = false;
+    const showIdentity = identity => {
+        field('station-name').textContent = [identity.hostname, client.mac, client.ap, client.ssid].filter(Boolean).join(' · ');
+        const addressLine = field('station-addresses');
+        addressLine.textContent = [...(identity.addresses ?? []),
+            identity.last_known ? 'Last known identity' : null].filter(Boolean).join(' · ');
+        addressLine.hidden = !addressLine.textContent;
+    };
+    const updateActions = () => {
+        send.disabled = reading || sending || refreshing || !info?.can_steer || !select.value || btm === false;
+        refresh.disabled = sending || refreshing;
+        select.disabled = sending;
+    };
+    const showCandidates = result => {
+        info = result;
+        const candidates = info.candidates ?? [];
+        const selected = select.value;
+        select.replaceChildren(new Option('Select a target', ''));
+        for (const [label, rows, recent] of [
+            ['Recent sightings', candidates, true],
+            ['Older or undated sightings', info.previous_sightings ?? [], false],
+            ['Same SSID · no client signal', info.unobserved_radios ?? [], false],
+        ]) {
+            if (!rows.length) continue;
+            const group = document.createElement('optgroup');
+            group.label = label;
+            for (const candidate of rows) {
+                const iface = candidate.radio?.replace(/^hostapd\./, '');
+                const width = candidate.ap_width == null ? 'AP width —' : 'AP width ' + candidate.ap_width + ' MHz';
+                const signal = candidate.signal == null ? null : candidate.signal + ' dBm';
+                const age = candidate.age != null ? candidate.age + ' s ago' : signal ? 'Age unknown' : null;
+                const name = [candidate.ap, iface, band(candidate.freq), width, signal, age].filter(Boolean).join(' · ');
+                const option = new Option(name + (recent && !candidate.eligible ? ' · No neighbor report' : ''), candidate.node);
+                option.title = candidate.bssid;
+                option.disabled = !recent || !candidate.eligible;
+                group.append(option);
+            }
+            select.append(group);
+        }
+        if (candidates.some(candidate => candidate.eligible && candidate.node === selected)) select.value = selected;
+        const maxAge = info.sighting_max_age_seconds ?? 30;
+        candidateState.textContent = candidates.length ?
+            'Signal measured by each AP within the last ' + maxAge + ' seconds. The client decides whether to move.' :
+            'No client sightings on other radios for this SSID within the last ' + maxAge + ' seconds.';
+        if (!info.can_steer && info.steering_block_reason) candidateState.textContent += ' ' + info.steering_block_reason;
+        else if (btm === false) candidateState.textContent += ' This client has not advertised 802.11v BSS transition support.';
+        if (info.identity) showIdentity(info.identity);
+        updateActions();
+    };
+    function wait() {
+        return new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    select.replaceChildren(new Option('Select a target', ''));
+    feedback.textContent = '';
+    candidateState.textContent = 'Loading candidates…';
+    select.onchange = updateActions;
+    refresh.onclick = async () => {
+        refreshing = true;
+        updateActions();
+        try {
+            const result = await get(infoUrl);
+            if (current()) showCandidates(result);
+        } catch (error) {
+            if (current()) candidateState.textContent = error.message;
+        } finally {
+            refreshing = false;
+            if (current()) updateActions();
+        }
+    };
+    send.onclick = async () => {
+        const target = select.value;
+        if (send.disabled || !target) return;
+        sending = true;
+        updateActions();
+        feedback.textContent = 'Sending roaming request…';
+        let sent = false;
+        try {
+            const statusUrl = await submitStationJob({...station, target}, info.csrf);
+            for (let attempt = 0; attempt < 20 && current(); attempt++) {
+                await wait();
+                if (!current()) return;
+                const result = await get(statusUrl);
+                if (!current()) return;
+                if (result.pending) continue;
+                if (result.error) throw new Error(result.error);
+                if (result.roamed) {
+                    feedback.textContent = 'Client now connected to the selected access point.';
+                    select.value = '';
+                    info.can_steer = false;
+                    refreshStatus();
+                    return;
+                }
+                if (result.sent) {
+                    sent = true;
+                    feedback.textContent = 'Request sent. Waiting for the client to move…';
+                }
+            }
+            if (current()) feedback.textContent = sent ? 'Request sent. The selected AP has yet to report a connection.' :
+                'Request status unavailable. Check the current association.';
+        } catch (error) {
+            if (current()) feedback.textContent = sent ? 'Request sent. Check the current association.' : error.message;
+        } finally {
+            sending = false;
+            if (current()) updateActions();
+        }
+    };
+    updateActions();
+    field('station-title').textContent = roamOnly ? 'Request roam' : 'Station details';
+    showIdentity(client);
+    const fields = field('station-fields');
+    fields.replaceChildren();
+    fields.hidden = roamOnly;
+    if (!roamOnly) stationField('AP channel width', client.ap_width == null ? null : client.ap_width + ' MHz');
+    state.textContent = roamOnly ? 'Checking 802.11v support…' : 'Reading station details…';
+    const opener = document.activeElement;
+    dialog.onclose = () => {
+        if (!opener?.dataset.stationKey || opener.isConnected || request !== stationRequest) return;
+        const selector = roamOnly ? '.roam-shortcut, .station-link' : '.station-link';
+        const buttons = [...field('clients').querySelectorAll(selector)]
+            .filter(button => button.dataset.stationKey === opener.dataset.stationKey);
+        (buttons.find(button => button.classList.contains('roam-shortcut')) ?? buttons[0])?.focus({preventScroll:true});
+    };
+    dialog.showModal();
+    if (roamOnly) select.focus({preventScroll:true});
+    try {
+        const result = await get(infoUrl);
+        if (!current()) return;
+        showCandidates(result);
+        const ft = info.last_ft;
+        if (!roamOnly) stationField('Last logged FT', ft ? [formatDate(ft.at), ft.ap, ft.bss].filter(Boolean).join(' · ') : 'No FT event in retained logs');
+        const akm = client.wifi_security?.akm;
+        const ftAkm = value => value ?
+            (value.startsWith('FT-') ? 'FT key management (' + value + ')' : 'No FT AKM reported (' + value + ')') : null;
+        if (!info.can_query) {
+            if (!roamOnly) stationField('802.11r negotiated AKM', ftAkm(akm));
+            state.textContent = roamOnly ? 'Roaming requests require an enrolled source AP.' :
+                'Configure AP telemetry deployment to read live station security details.';
+            return;
+        }
+        if (roamOnly && (!info.can_steer || !info.candidates.some(candidate => candidate.eligible))) {
+            state.textContent = '';
+            return;
+        }
+        const statusUrl = await submitStationJob(station, info.csrf);
+        for (let attempt = 0; attempt < 25 && current(); attempt++) {
+            await wait();
+            if (!current()) return;
+            const result = await get(statusUrl);
+            if (!current()) return;
+            if (result.pending) continue;
+            if (result.error) throw new Error(result.error);
+            const details = result.details;
+            btm = details.btm;
+            showCandidates(info);
+            if (roamOnly) {
+                state.textContent = btm == null ? 'The AP will check 802.11v support before sending.' : '';
+                return;
+            }
+            stationField('Wi-Fi generation', details.generation);
+            stationField('Security', details.protocol);
+            stationField('Key management (AKM)', details.akm);
+            stationField('Pairwise cipher', details.cipher);
+            stationField('Protected management frames', details.pmf == null ? null : details.pmf ? 'Yes' : 'No');
+            stationField('802.11r negotiated AKM', ftAkm(details.akm ?? akm));
+            stationField('802.11k advertised', details.rrm?.join(' · ') || (details.rrm ? 'No listed measurements' : null));
+            stationField('802.11k report', details.measurement_age == null ? null : details.measurement_age + ' s before query');
+            stationField('802.11v BSS transition', btm == null ? null : btm ? 'Advertised' : 'Not advertised');
+            const response = details.btm_response;
+            stationField('802.11v last response', response ? (response.code === 0 ? 'Accepted' : 'Status ' + response.code) +
+                ' · ' + response.age + ' s before query' : null);
+            state.textContent = details.source;
+            return;
+        }
+        if (current()) state.textContent = 'The station query expired.';
+    } catch (error) {
+        if (current()) state.textContent = error.message;
+    } finally {
+        reading = false;
+        if (current()) updateActions();
+    }
+}
+async function get(path) {
+    const response = await fetch(path, {cache:'no-store'});
+    if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || 'HTTP ' + response.status);
+    }
+    return response.json();
+}
+async function deploy(target, label, csrf) {
+    if (deploymentPending) return;
+    deploymentPending = true;
+    field('deploy-feedback').textContent = 'Queueing deployment for ' + label + '…';
+    try {
+        const response = await fetch('/api/deployments', {
+            method:'POST', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf},
+            body:JSON.stringify({ap:target})
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
+        field('deploy-feedback').textContent = result.queued
+            ? 'Queued for ' + result.queued + (result.queued === 1 ? ' AP.' : ' APs.')
+            : target === 'all' ? 'No new deployments needed.' : 'Deployment already queued or running.';
+    } catch (error) {
+        field('deploy-feedback').textContent = error.message;
+    } finally {
+        deploymentPending = false;
+        refreshDeployments();
+    }
+}
+function showAgentVersion(parent, version, fallback) {
+    const value = addText(parent, 'span', version ? version.slice(0, 12) : fallback, version ? 'mono' : 'muted');
+    if (version) value.title = version;
+}
+function showDeployments(status) {
+    const targets = status.targets ?? [];
+    const inventory = status.access_points ?? targets.map(ap => ({
+        name:ap.name, ip:ap.ip, log_ap:ap.name, state:'unreported'
+    }));
+    if (selectedView === 'telemetry') showAPReportCount(inventory);
+    const signature = JSON.stringify(status);
+    if (signature === deploymentSignature) return;
+    const firstLoad = !deploymentSignature;
+    deploymentSignature = signature;
+    field('deploy-controls').hidden = !status.enabled;
+    const setup = field('deploy-setup');
+    setup.hidden = !status.enabled;
+    const ready = status.worker === 'ready';
+    field('deploy-worker').textContent = ready ? 'Deployment worker ready' :
+        (status.worker ?? 'Deployment disabled');
+    const available = field('deploy-available-version');
+    available.replaceChildren();
+    showAgentVersion(available, status.available_version, 'Unavailable');
+    const busy = ap => ['queued', 'running'].includes(ap.state);
+    const pending = targets.filter(ap => !busy(ap) && ap.action !== 'redeploy');
+    const updates = pending.filter(ap => ap.action === 'update').length;
+    const updateCount = field('deploy-updates');
+    updateCount.hidden = updates === 0;
+    updateCount.textContent = updates + (updates === 1 ? ' update available' : ' updates available');
+    const all = field('deploy-all');
+    all.disabled = !ready || pending.length === 0;
+    all.title = 'Install or update on APs that need it';
+    all.onclick = () => {
+        if (window.confirm('Install or update telemetry on ' + pending.length + ' access point(s)?')) {
+            deploy('all', 'all APs', status.csrf);
+        }
+    };
+    const list = field('deploy-targets');
+    const focused = focusedLink(list);
+    const focusedAction = list.contains(document.activeElement) ? document.activeElement.dataset.deployIp : null;
+    list.replaceChildren();
+    if (!inventory.length) {
+        empty(list, status.enabled ? 'No APs detected or configured. Follow the setup instructions below.' :
+            'No access point reports yet.', 5);
+    }
+    const discovered = new Set((status.setup_required ?? []).map(ap => ap.ip));
+    if (status.enabled && firstLoad && (!targets.length || discovered.size)) setup.open = true;
+    field('deploy-setup-count').textContent = discovered.size ? '· ' + discovered.size + ' detected' : '';
+    const targetByAddress = new Map(targets.map(ap => [ap.ip, ap]));
+    const deploymentLabels = {queued:'Queued', running:'Installing…', success:'Service running', error:'Deployment failed'};
+    const reportLabels = {reporting:'Reporting', overdue:'Overdue', unreported:'No report yet'};
+    for (const report of inventory) {
+        const ap = targetByAddress.get(report.ip);
+        const row = list.insertRow();
+        const name = row.insertCell();
+        const link = addText(name, 'a', report.name, 'log-link');
+        link.href = logsHash(new URLSearchParams({ap:report.log_ap.toLowerCase()}));
+        if (report.ip) {
+            link.title = report.ip;
+            if (!ap) addText(name, 'span', report.ip, 'secondary mono');
+        }
+        const running = row.insertCell();
+        showAgentVersion(running, ap ? ap.running_version : report.running_version, 'Unreported');
+        if (ap && !ap.running_version && ap.installed_version) {
+            const last = addText(running, 'span', 'Last deployed ' + ap.installed_version.slice(0, 12), 'secondary');
+            last.title = ap.installed_version;
+        }
+        const lastReport = row.insertCell();
+        addText(lastReport, 'span', reportLabels[report.state], 'badge ap-health-' + report.state);
+        if (report.seen != null) {
+            const time = addText(lastReport, 'time', formatDate(report.seen), 'secondary');
+            time.dateTime = new Date(report.seen * 1000).toISOString();
+        }
+        const state = row.insertCell();
+        const actions = row.insertCell();
+        labelCardCells(row, [null, 'Running version', 'Last report', 'Deployment status', 'Action']);
+        if (!ap) {
+            state.textContent = status.enabled ? (discovered.has(report.ip) ? 'Setup required' : 'Not enrolled') : '—';
+            actions.textContent = '—';
+            actions.className = 'card-placeholder';
+            if (!status.enabled) state.className = 'card-placeholder';
+            continue;
+        }
+        state.textContent = deploymentLabels[ap.state] || '';
+        if (ap.updated) addText(state, 'span', formatDate(ap.updated), 'secondary');
+        const update = ap.action === 'update';
+        if (update || (ap.running_version && ap.running_version === status.available_version)) {
+            const line = addText(state, 'div', '', 'secondary');
+            addText(line, 'span', update ? 'Update available' : 'Up to date', update ? 'badge update-available' : 'badge ft');
+        }
+        if (ap.installed && !ap.installed_version && !ap.running_version) addText(state, 'span', 'Installed version unknown', 'secondary');
+        if (ap.detail) addText(state, 'span', ap.detail, 'secondary deploy-result');
+        let button;
+        if (ap.action === 'redeploy') {
+            const options = addText(actions, 'div', '', 'redeploy-options');
+            const installed = addText(options, 'button', 'Deploy telemetry');
+            installed.type = 'button';
+            installed.disabled = true;
+            installed.title = 'Telemetry agent already installed';
+            button = addText(options, 'button', 'Redeploy telemetry', 'link redeploy');
+        } else if (ap.action === 'update') {
+            button = addText(actions, 'button', 'Update telemetry agent', 'primary');
+        } else {
+            button = addText(actions, 'button', 'Deploy telemetry');
+        }
+        button.type = 'button';
+        button.setAttribute('aria-label', button.textContent + ' to ' + ap.name);
+        button.dataset.deployIp = ap.ip;
+        button.disabled = !ready || busy(ap);
+        button.onclick = () => deploy(ap.ip, ap.name, status.csrf);
+        if (focusedAction === ap.ip) button.focus({preventScroll:true});
+    }
+    restoreLinkFocus(list, focused);
+}
+async function refreshDeployments() {
+    if (refreshingDeployments || document.hidden) return;
+    refreshingDeployments = true;
+    try {
+        showDeployments(await get('/api/deployments'));
+    } catch (error) {
+        deploymentSignature = '';
+        field('deploy-worker').textContent = error.message;
+    } finally {
+        refreshingDeployments = false;
+    }
+}
+function showFilterChoices(select, defaultLabel, options) {
+    const selected = select.value;
+    if (selected && !options.some(([value]) => value === selected)) {
+        options.push([selected, select.selectedOptions[0]?.text ?? selected]);
+    }
+    if (select.options.length === options.length + 1 && options.every(([value, label], index) =>
+        select.options[index + 1].value === value && select.options[index + 1].text === label)) return;
+    select.replaceChildren(new Option(defaultLabel, ''), ...options.map(([value, label]) => new Option(label, value)));
+    select.value = selected;
+}
+function showMacSuggestions(macs, hostnames = {}) {
+    const list = field('client-macs');
+    const labels = macs.map(mac => hostnames[mac] ? mac + ' · ' + hostnames[mac] : mac);
+    if (list.options.length === labels.length && labels.every((label, index) => list.options[index].value === label)) return;
+    const options = document.createDocumentFragment();
+    for (const label of labels) options.append(new Option(label, label));
+    list.replaceChildren(options);
+}
+function apNameIsAddress(ap) {
+    return ap.name === ap.ip || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ap.name) ||
+        (ap.name.includes(':') && /^[\da-f:.]+$/i.test(ap.name));
+}
+function showAPReportCount(aps) {
+    const reporting = aps.filter(ap => ap.state === 'reporting').length;
+    const overdue = aps.filter(ap => ap.state === 'overdue').length;
+    field('source').textContent = reporting + ' of ' + aps.length + ' APs reporting' + (overdue ? ' · ' + overdue + ' overdue' : '');
+}
+function showAccessPoints(status) {
+    const aps = status.access_points ?? [];
+    showAPReportCount(aps);
+    const choices = new Map();
+    const ordered = [...aps].sort((a, b) => apNameIsAddress(a) - apNameIsAddress(b) || nameOrder.compare(a.name, b.name));
+    for (const ap of ordered) {
+        const key = ap.log_ap.toLowerCase();
+        if (!choices.has(key)) choices.set(key, ap.name);
+    }
+    showFilterChoices(field('ap-select'), 'All APs', [...choices]);
+    showFilterChoices(field('ssid-select'), 'All SSIDs', status.ssids.map(ssid => [ssid, ssid]));
+}
+function showStatus(status) {
+    const observer = status.observer;
+    const clients = field('clients');
+    const state = field('live-state');
+    latestClients = null;
+    field('live-filter-count').textContent = '';
+    state.className = observer?.stale ? 'warning' : 'muted';
+    if (!status.observer_enabled) {
+        clients.replaceChildren();
+        state.textContent = 'usteer observer is disabled';
+        empty(clients, 'See Roaming and logs for Wi-Fi events.', 7);
+        return;
+    }
+    if (!observer || observer.stale) {
+        clients.replaceChildren();
+        state.textContent = observer ? 'Stale · Last snapshot ' + formatDate(observer.received) + ' · Limit ' + observer.stale_after_seconds + ' s' :
+            'Waiting for the usteer observer';
+        empty(clients, 'No current client associations.', 7);
+        return;
+    }
+    state.textContent = observer.unique_clients + (observer.unique_clients === 1 ? ' live client' : ' live clients') +
+        ' · Snapshot ' + formatDate(observer.received) + ' · Stale after ' + observer.stale_after_seconds + ' s';
+    state.title = 'Unique connected client MACs in the latest usteer snapshot. Reports from multiple APs count once.';
+    latestClients = observer.clients;
+    const radios = observer.nodes ?? latestClients;
+    const apChoices = [...new Map(radios.map(radio => [liveApKey(radio), radio.ap]))];
+    apChoices.sort((a, b) => nameOrder.compare(a[1], b[1]));
+    const ssids = [...new Set(radios.map(radio => radio.ssid).filter(Boolean))];
+    ssids.sort(nameOrder.compare);
+    showFilterChoices(field('live-ap-filter'), 'All APs', apChoices);
+    showFilterChoices(field('live-ssid-filter'), 'All SSIDs', ssids.map(ssid => [ssid, ssid]));
+    showLiveClients();
+}
+function liveApKey(radio) {
+    return radio.ap_ip || radio.ap;
+}
+function updateClientSortHeaders() {
+    for (const button of clientSortButtons) {
+        const current = button.dataset.sort === clientSort.key;
+        const header = button.closest('th');
+        if (current) header.setAttribute('aria-sort', clientSort.direction === 1 ? 'ascending' : 'descending');
+        else header.removeAttribute('aria-sort');
+        button.querySelector('.sort-direction').textContent = current ? (clientSort.direction === 1 ? '↑' : '↓') : '';
+    }
+    field('live-compact-sort').value = clientSort.key;
+    field('live-compact-direction').textContent = clientSort.direction === 1 ? 'Ascending ↑' : 'Descending ↓';
+}
+function setClientSort(key, direction) {
+    clientSort = {key, direction};
+    try { localStorage.setItem(clientSortStorage, key + ':' + direction); } catch {}
+    updateClientSortHeaders();
+    showLiveClients();
+}
+function placeLiveFilters() {
+    for (const column of ['ap', 'ssid']) {
+        const select = field('live-' + column + '-filter');
+        const parent = field(compactLive.matches ? 'live-compact-' + column : 'live-' + column + '-heading');
+        if (select.parentNode !== parent) parent.append(select);
+    }
+}
+function multipleReports(parent, client, reports, openReports, focusedReport) {
+    const explanation = 'usteer reports the same client as connected to several radios. During roaming an earlier report can still be present. The client is counted once.';
+    const details = addText(parent, 'details', '', 'multiple-reports');
+    const key = client.mac + '@' + client.node;
+    details.dataset.record = key;
+    details.open = openReports.has(key);
+    const summary = addText(details, 'summary', 'Multiple reports (' + reports.length + ')');
+    const labels = reports.map(report => {
+        const age = report.seen_ms >= 0 && report.seen_ms != null ? Math.floor(report.seen_ms / 1000) + ' s at snapshot' : null;
+        return [report.ap, report.radio?.replace(/^hostapd\./, ''), report.ssid, report.bssid,
+            report.signal == null ? null : report.signal + ' dBm', age].filter(Boolean).join(' · ');
+    });
+    summary.title = [explanation, ...labels].join('\n');
+    addText(details, 'p', explanation, 'secondary');
+    const list = addText(details, 'ul', '', 'report-list secondary');
+    for (const label of labels) addText(list, 'li', label);
+    if (focusedReport === key) summary.focus({preventScroll:true});
+}
+function showLiveClients() {
+    if (!latestClients) return;
+    const clients = field('clients');
+    const focused = focusedLink(clients);
+    const activeStation = document.activeElement?.dataset.stationKey;
+    const activeShortcut = document.activeElement?.classList.contains('roam-shortcut');
+    const openReports = new Set([...clients.querySelectorAll('.multiple-reports[open]')].map(node => node.dataset.record));
+    const focusedReport = document.activeElement?.closest('.multiple-reports')?.dataset.record;
+    clients.replaceChildren();
+    const ap = field('live-ap-filter').value;
+    const ssid = field('live-ssid-filter').value;
+    const matches = latestClients.filter(client => (!ap || liveApKey(client) === ap) && (!ssid || client.ssid === ssid));
+    field('live-filter-count').textContent = ap || ssid ? ' · ' + new Set(matches.map(client => client.mac)).size + ' shown' : '';
+    if (!matches.length) empty(clients, ap || ssid ? 'No clients match these filters.' : 'usteer reports no connected clients.', 7);
+    const sortValue = clientSortFields[clientSort.key];
+    const ordered = matches.sort((a, b) => {
+        const first = sortValue(a), second = sortValue(b);
+        if (first == null || first === '') return second == null || second === '' ? 0 : 1;
+        if (second == null || second === '') return -1;
+        const order = typeof first === 'number' ? first - second : nameOrder.compare(first, second);
+        return clientSort.direction * order;
+    });
+    const reportsByMac = new Map();
+    for (const client of latestClients) {
+        if (!client.ambiguous) continue;
+        if (!reportsByMac.has(client.mac)) reportsByMac.set(client.mac, []);
+        reportsByMac.get(client.mac).push(client);
+    }
+    for (const client of ordered) {
+        const row = clients.insertRow();
+        const clientCell = row.insertCell();
+        clientDetails(clientCell, client);
+        const station = addText(clientCell, 'button', 'Station details', 'link station-link');
+        station.type = 'button';
+        const stationKey = client.mac + '@' + client.node;
+        station.dataset.stationKey = stationKey;
+        station.setAttribute('aria-label', 'Station details for ' + (client.hostname || client.mac) + ' on ' + client.ap);
+        station.onclick = () => showStationDetails(client);
+        const apCell = row.insertCell();
+        const heading = addText(apCell, 'div', '', 'ap-heading');
+        const ap = addText(heading, 'span', client.ap);
+        if (client.ap_ip) ap.title = client.ap_ip;
+        let roam;
+        if (client.roam_targets > 0) {
+            roam = addText(heading, 'button', '', 'roam-shortcut');
+            roam.type = 'button';
+            roam.dataset.stationKey = stationKey;
+            const targets = client.roam_targets + (client.roam_targets === 1 ? ' roaming target' : ' roaming targets');
+            roam.title = targets + ' available. 802.11v support is checked when opened.';
+            roam.setAttribute('aria-label', 'Choose a roaming target for ' + (client.hostname || client.mac) + ' on ' + client.ap);
+            addText(roam, 'span', '⇄', 'roam-icon').setAttribute('aria-hidden', 'true');
+            addText(roam, 'span', client.roam_targets).setAttribute('aria-hidden', 'true');
+            roam.onclick = () => showStationDetails(client, {roamOnly:true});
+        }
+        if (activeStation === stationKey) (activeShortcut && roam ? roam : station).focus({preventScroll:true});
+        const iface = client.radio?.startsWith('hostapd.') ? client.radio.slice('hostapd.'.length) : null;
+        const radio = [iface, client.bssid].filter(Boolean).join(' · ');
+        if (radio) addText(apCell, 'span', radio, 'secondary mono');
+        if (client.ambiguous) multipleReports(apCell, client, reportsByMac.get(client.mac), openReports, focusedReport);
+        addText(row, 'td', client.ssid);
+        const frequency = row.insertCell();
+        addText(frequency, 'span', band(client.freq));
+        addText(frequency, 'span', 'AP width ' + (client.ap_width == null ? '—' : client.ap_width + ' MHz'), 'secondary');
+        const rates = client.rates ?? {};
+        channelWidth(frequency, rates);
+        const security = row.insertCell();
+        security.className = 'security';
+        if (client.wifi_security) {
+            const {generation, protocol, akm, cipher} = client.wifi_security;
+            addText(security, 'span', generation);
+            const authentication = akm === 'PSK' && protocol === 'RSN' ? 'WPA2-PSK' : akm || protocol;
+            addText(security, 'span', [authentication, cipher].filter(Boolean).join(' · ') || '—', 'secondary');
+        } else security.textContent = '—';
+        const rate = addText(row.insertCell(), 'div', '', 'rate-grid');
+        addText(rate, 'span', 'Link rate', 'secondary');
+        addText(rate, 'span', ratePair(rates.tx_rate, rates.rx_rate));
+        addText(rate, 'span', 'Throughput', 'secondary');
+        addText(rate, 'span', ratePair(rates.down, rates.up));
+        signalMeter(row.insertCell(), client.signal);
+        labelCardCells(row, [null, 'Access point', 'SSID', 'Band / frequency', 'Wi-Fi / security', 'Rates ↓ / ↑ Mbit/s', 'Signal']);
+    }
+    restoreLinkFocus(clients, focused);
+}
+function showEvents(rows) {
+    const table = field('events');
+    field('events-state').textContent = rows.length + ' entries · newest first';
+    const signature = JSON.stringify(rows);
+    if (signature === eventsSignature) return;
+    eventsSignature = signature;
+    const focused = focusedLink(table);
+    table.replaceChildren();
+    if (!rows.length) empty(table, 'No matching events.', 7);
+    for (const event of rows) {
+        const row = table.insertRow();
+        addText(row, 'td', formatDate(event.at), 'nowrap');
+        addText(row, 'td', event.ap);
+        const network = row.insertCell();
+        addText(network, 'span', event.ssid);
+        const [frequencyBand] = frequencyInfo(event.freq);
+        if (frequencyBand) addText(network, 'span', '(' + frequencyBand + ')', 'secondary nowrap');
+        const client = row.insertCell();
+        client.className = 'log-client';
+        clientDetails(client, event, {inlineIPv4:true});
+        const cell = row.insertCell();
+        const ft = event.kind === 'connected' && event.auth === 'ft';
+        let title = event.service || 'Syslog';
+        if (event.kind === 'connected') title = ft ? 'FT' :
+            (event.auth === 'open' ? 'Open system' : (event.auth?.toUpperCase() || 'Connected'));
+        if (event.kind === 'disconnected') title = 'Disconnected';
+        const badge = addText(cell, 'span', title, ft ? 'badge ft' : 'badge');
+        if (event.auth === 'open') badge.title = '802.11 open-system authentication. The connection can still use WPA encryption.';
+        addText(row, 'td', event.message, 'msg');
+        addText(row, 'td', event.comment, 'log-comment muted');
+    }
+    restoreLinkFocus(table, focused);
+}
+function showTopology(aps) {
+    const state = field('radio-state');
+    const count = aps.reduce((total, ap) => total + ap.radios.length, 0);
+    state.textContent = aps.length ? aps.length + (aps.length === 1 ? ' AP' : ' APs') +
+        ' · ' + count + (count === 1 ? ' active BSS' : ' active BSSs') : 'No access points found.';
+    const signature = JSON.stringify(aps);
+    if (signature === topologySignature) return;
+    topologySignature = signature;
+    const groups = field('radio-groups');
+    groups.replaceChildren();
+    for (const [index, ap] of aps.entries()) {
+        const group = addText(groups, 'div', '', 'radio-group');
+        const heading = addText(group, 'h3', ap.name);
+        heading.id = 'radio-ap-' + index;
+        if (ap.ips.length) heading.title = ap.ips.join(' · ');
+        if (!ap.radios.length) {
+            addText(group, 'p', 'No current radio data.', 'muted');
+            continue;
+        }
+        const table = addText(addText(group, 'div', '', 'scroll radio-scroll'), 'table', '');
+        table.setAttribute('aria-labelledby', heading.id);
+        const header = table.createTHead().insertRow();
+        for (const name of ['Radio / interface', 'SSID', 'BSSID', 'Band / frequency', 'Channel width', 'Wi-Fi generation']) {
+            addText(header, 'th', name).scope = 'col';
+        }
+        const cells = table.createTBody();
+        for (const radio of ap.radios) {
+            const row = cells.insertRow();
+            addText(row, 'td', [radio.phy, radio.bss].filter(Boolean).join(' · ') || '—', 'mono');
+            addText(row, 'td', radio.ssid);
+            addText(row, 'td', radio.bssid, 'mono');
+            addText(row, 'td', band(radio.freq, radio.channel));
+            addText(row, 'td', radio.ap_width == null ? '—' : radio.ap_width + ' MHz');
+            addText(row, 'td', radio.generation);
+        }
+    }
+}
+function showStatistics(stats) {
+    const windowSeconds = stats.roam_window_seconds ?? 900;
+    field('stats-roam-window').textContent = windowSeconds % 60 === 0 ? windowSeconds / 60 + ' min' : windowSeconds + ' s';
+    for (const [id, rows, columns] of [
+        ['stats-top', stats.top, ['switches', 'ft']],
+        ['stats-issues', stats.issues, ['non_ft', 'ack', 'key']],
+        ['stats-ssids', stats.ssids, ['connections', 'ft', 'switches', 'non_ft']],
+    ]) {
+        const table = field(id);
+        table.replaceChildren();
+        if (!rows.length) empty(table, 'No matching events in this window.', columns.length + 1);
+        for (const item of rows) {
+            const row = table.insertRow();
+            if (item.mac) clientDetails(row.insertCell(), item, {showMissing:true});
+            else addText(row, 'td', item.ssid);
+            for (const column of columns) addText(row, 'td', item[column]);
+        }
+    }
+}
+async function refreshStatistics() {
+    if (selectedView !== 'statistics' || document.hidden) return;
+    const request = ++statisticsRequest;
+    const state = field('statistics-state');
+    try {
+        const stats = await get('/api/statistics?hours=' + field('stats-hours').value);
+        if (request === statisticsRequest) { showStatistics(stats); state.textContent = ''; }
+    } catch (error) {
+        if (request === statisticsRequest) state.textContent = error.message;
+    }
+}
+function showView() {
+    const [view, search = ''] = location.hash.slice(1).split('?', 2);
+    const previousView = selectedView;
+    selectedView = ['logs', 'aps', 'statistics', 'telemetry'].includes(view) ? view : 'overview';
+    const hasInventory = selectedView === 'overview' || selectedView === 'logs';
+    for (const page of ['overview', 'logs', 'aps', 'statistics', 'telemetry']) {
+        field(page).hidden = page !== selectedView;
+        if (page === selectedView) field(page + '-link').setAttribute('aria-current', 'page');
+        else field(page + '-link').removeAttribute('aria-current');
+    }
+    field('source').hidden = !hasInventory && selectedView !== 'telemetry';
+    if (previousView !== selectedView) window.scrollTo(0, 0);
+    if (selectedView === 'logs' && activeLogHash !== location.hash) {
+        activeLogHash = location.hash;
+        logFilters = new URLSearchParams(search);
+        filters.elements.mode.value = logFilters.get('mode') === 'logs' ? 'logs' : 'events';
+        for (const name of logFilterNames) {
+            const input = filters.elements[name];
+            const value = logFilters.get(name) ?? '';
+            if (input.tagName === 'SELECT' && value && ![...input.options].some(option => option.value === value)) {
+                input.add(new Option(value, value));
+            }
+            input.value = value;
+        }
+        field('logs-link').href = logsHash(logFilters);
+        if (search && (previousView !== selectedView || document.activeElement?.classList.contains('log-link'))) {
+            window.scrollTo(0, 0);
+            field('events-title').focus({preventScroll:true});
+        }
+    }
+    if (selectedView === 'telemetry') refreshDeployments();
+    if (selectedView === 'statistics') refreshStatistics();
+    if (hasInventory || selectedView === 'aps') refreshStatus();
+    if (selectedView === 'logs') refreshLogs();
+}
+async function refreshStatus() {
+    const view = selectedView;
+    if (!['overview', 'logs', 'aps'].includes(view) || refreshingStatus || document.hidden) return;
+    refreshingStatus = true;
+    try {
+        const path = {overview:'/api/status', logs:'/api/status?clients=0', aps:'/api/status?view=aps'};
+        const status = await get(path[view]);
+        if (view !== selectedView) return;
+        if (view === 'aps') showTopology(status.access_points);
+        else {
+            showAccessPoints(status);
+            if (view === 'overview') showStatus(status);
+            else if (status.client_macs) showMacSuggestions(status.client_macs, status.client_hostnames);
+        }
+    } catch {
+        if (view !== selectedView) return;
+        if (view === 'aps') {
+            field('radio-state').textContent = 'Could not load radio data.';
+            return;
+        }
+        field('source').textContent = 'Could not load AP status.';
+        if (view === 'overview') {
+            field('live-state').textContent = 'Live status unavailable';
+            field('live-state').className = 'warning';
+        }
+    } finally {
+        refreshingStatus = false;
+        if (view !== selectedView) refreshStatus();
+    }
+}
+async function refreshLogs() {
+    if (selectedView !== 'logs' || document.hidden) return;
+    const mode = logFilters.get('mode') === 'logs' ? 'logs' : 'events';
+    const params = new URLSearchParams({limit:field('log-limit').value});
+    for (const key of logFilterNames) {
+        const value = logFilters.get(key);
+        if (value) params.set(key, (key === 'since' || key === 'until') ? new Date(value).getTime() / 1000 : value);
+    }
+    const url = '/api/' + mode + '?' + params;
+    if (url === pendingLogsKey) return;
+    pendingLogsKey = url;
+    const request = ++logsRequest;
+    try {
+        const rows = await get(url);
+        if (request === logsRequest && selectedView === 'logs') showEvents(rows);
+    } catch (error) {
+        if (request === logsRequest && selectedView === 'logs') field('events-state').textContent = error.message;
+    } finally {
+        if (request === logsRequest) pendingLogsKey = null;
+    }
+}
+filters.addEventListener('submit', event => {
+    event.preventDefault();
+    const data = new FormData(filters);
+    const params = new URLSearchParams();
+    if (data.get('mode') === 'logs') params.set('mode', 'logs');
+    for (const key of logFilterNames) {
+        const value = data.get(key);
+        if (value) params.set(key, key === 'mac' ? value.split(' · ', 1)[0] : value);
+    }
+    filters.elements.mac.value = params.get('mac') ?? '';
+    const hash = logsHash(params);
+    if (location.hash === hash) refreshLogs();
+    else location.hash = hash;
+});
+filters.addEventListener('reset', () => {
+    if (location.hash === '#logs') refreshLogs();
+    else location.hash = '#logs';
+});
+field('stats-hours').addEventListener('change', refreshStatistics);
+field('log-limit').addEventListener('change', refreshLogs);
+field('live-ap-filter').addEventListener('change', showLiveClients);
+field('live-ssid-filter').addEventListener('change', showLiveClients);
+field('live-compact-sort').addEventListener('change', event => setClientSort(event.target.value, 1));
+field('live-compact-direction').addEventListener('click', () => setClientSort(clientSort.key, -clientSort.direction));
+for (const button of clientSortButtons) {
+    button.addEventListener('click', () => {
+        const key = button.dataset.sort;
+        setClientSort(key, key === clientSort.key ? -clientSort.direction : 1);
+    });
+}
+placeLiveFilters();
+compactLive.addEventListener('change', placeLiveFilters);
+updateClientSortHeaders();
+window.addEventListener('hashchange', showView);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) showView(); });
+showView();
+setInterval(() => {
+    if (selectedView === 'telemetry') refreshDeployments();
+    refreshStatus();
+    refreshLogs();
+}, 4000);
+setInterval(refreshStatistics, 30000);
+</script>
+</body>
+</html>

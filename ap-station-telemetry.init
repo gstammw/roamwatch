@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+START=95
+USE_PROCD=1
+
+start_service() {
+    config_load wifi_monitor
+    config_get target telemetry target
+    [ -n "$target" ] || return 1
+    config_get port telemetry port 5514
+    config_get interval telemetry interval 8
+    procd_open_instance
+    procd_set_param command /bin/sh /usr/sbin/ap-station-telemetry "$target" "$port" "$interval"
+    procd_set_param respawn
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_reload_trigger wifi_monitor
+}

@@ -1,0 +1,4 @@
+services:
+  monitor:
+    # Use when the observer receives syslog and a proxy serves the dashboard.
+    ports: !reset []

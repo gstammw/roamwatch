@@ -1,0 +1,17 @@
+{
+  "sites": {
+    "main": {}
+  },
+  "access_points": [
+    {
+      "site": "main",
+      "name": "AP-Living-Room",
+      "ssh_ip": "192.0.2.101"
+    },
+    {
+      "site": "main",
+      "name": "AP-Upstairs",
+      "ssh_ip": "192.0.2.102"
+    }
+  ]
+}

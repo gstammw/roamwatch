@@ -1,0 +1,48 @@
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake libjson-c-dev libpcap-dev libssl-dev patch zlib1g-dev zstd
+COPY sources/ /sources/
+WORKDIR /src
+RUN set -eux; \
+    sha256sum --check /sources/SHA256SUMS; \
+    extract() { \
+      mkdir "$1"; \
+      tar --zstd -xf "/sources/$2" -C "$1" --strip-components=1; \
+    }; \
+    build_library() { \
+      cmake -S "$1" -B "$1/build" -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF; \
+      cmake --build "$1/build" --parallel 2; \
+      cmake --install "$1/build"; \
+      ldconfig; \
+    }; \
+    extract libubox libubox-2026.06.19~7dd12784.tar.zst; \
+    build_library libubox; \
+    extract ubus ubus-2026.06.28~24864e78.tar.zst; \
+    patch -d ubus -p1 < /sources/ubus-getrandom-compat.patch; \
+    build_library ubus; \
+    extract usteer usteer-2025.10.04~1d6524c6.tar.zst; \
+    patch -d usteer -p1 < /sources/usteer-station-age.patch; \
+    cmake -S usteer -B usteer/build; \
+    cmake --build usteer/build --target usteerd --parallel 2; \
+    install -m 0755 usteer/build/usteerd /usr/local/sbin/usteerd
+RUN set -eux; \
+    mkdir openssh; \
+    tar -xzf /sources/openssh-10.6p2.tar.gz -C openssh --strip-components=1; \
+    cd openssh; \
+    ./configure --without-pam --without-kerberos5 --without-libedit --without-zstd; \
+    make -j2 ssh; \
+    install -m 0755 ssh /usr/local/bin/ssh
+
+FROM python:3.12-slim-trixie
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends libjson-c5 libssl3t64 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/lib/*.so* /usr/local/lib/
+COPY --from=build /usr/local/bin/ubus /usr/local/bin/ssh /usr/local/bin/
+COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /usr/local/sbin/
+RUN ldconfig
+COPY --chmod=644 THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
+WORKDIR /app
+COPY observer.py telemetry_worker.py syslog_server.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init ./
+CMD ["python", "/app/observer.py"]

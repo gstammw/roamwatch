@@ -1,0 +1,61 @@
+services:
+  monitor:
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      WEB_USER: ${WEB_USER:-admin}
+      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
+      AP_TIMEZONE: ${AP_TIMEZONE:-Europe/Berlin}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      SYSLOG_MAX_ROWS: ${SYSLOG_MAX_ROWS:-250000}
+      SQLITE_MAX_MIB: ${SQLITE_MAX_MIB:-512}
+      SYSLOG_MAX_CONNECTIONS: ${SYSLOG_MAX_CONNECTIONS:-128}
+      TELEMETRY_STALE_SECONDS: ${TELEMETRY_STALE_SECONDS:-30}
+      ROAM_WINDOW_SECONDS: ${ROAM_WINDOW_SECONDS:-900}
+      FRITZBOX_INTERVAL: ${FRITZBOX_INTERVAL:-90}
+      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
+      OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
+      OBSERVER_ACTION_MAX_AGE_SECONDS: ${OBSERVER_ACTION_MAX_AGE_SECONDS:-15}
+      ROAM_CANDIDATE_MAX_AGE_SECONDS: ${ROAM_CANDIDATE_MAX_AGE_SECONDS:-30}
+    ports:
+      - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
+    volumes:
+      - monitor-data:/data
+      - ./config:/config:ro
+    networks:
+      - backend
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  observer:
+    build:
+      context: .
+      dockerfile: Dockerfile.observer
+    restart: unless-stopped
+    init: true
+    depends_on: [monitor]
+    environment:
+      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
+      OBSERVER_IP: ${OBSERVER_IP:?Set OBSERVER_IP in .env}
+      OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-5514}
+      OBSERVER_SYSLOG_ALLOWED_SOURCES: ${OBSERVER_SYSLOG_ALLOWED_SOURCES:-}
+      SYSLOG_MAX_CONNECTIONS: ${SYSLOG_MAX_CONNECTIONS:-128}
+      USTEER_INTERFACE: auto
+      USTEER_IPV6: ${USTEER_IPV6:-0}
+      OBSERVER_INTERVAL: ${OBSERVER_INTERVAL:-3}
+    networks:
+      backend: {}
+      observer_net:
+        ipv4_address: ${OBSERVER_IP:?Set OBSERVER_IP in .env}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+volumes:
+  monitor-data:
+
+networks:
+  backend: {}
+  observer_net:
+    external: true
+    name: ${OBSERVER_DOCKER_NETWORK:-wlan-observer}

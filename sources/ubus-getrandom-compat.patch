@@ -1,0 +1,24 @@
+--- a/ubusd_id.c
++++ b/ubusd_id.c
+@@ -14,6 +14,7 @@
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #ifdef __linux__
+ #include <sys/random.h>
+@@ -39,7 +40,12 @@ static ssize_t read_random(void *buf, size_t len)
+ 	 * GRND_INSECURE returns bytes without blocking on the CRNG, so
+ 	 * ubusd does not stall boot on boards whose pool seeds late.
+ 	 */
+-	return getrandom(buf, len, GRND_INSECURE);
++	ssize_t ret = getrandom(buf, len, GRND_INSECURE);
++
++	/* Kernels before Linux 5.6 reject GRND_INSECURE with EINVAL. */
++	if (ret < 0 && errno == EINVAL)
++		return getrandom(buf, len, 0);
++	return ret;
+ #else
+ 	if (random_fd < 0) {
+ 		random_fd = open("/dev/urandom", O_RDONLY);

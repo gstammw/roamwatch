@@ -1,0 +1,94 @@
+# RoamWatch on Synology DSM
+
+Install **Container Manager** from DSM's Package Center. The commands below use SSH and an administrator account on the NAS. Use a directory on your Docker share, for example `/volume1/docker/roamwatch`.
+
+## Connect to the AP management VLAN
+
+If the NAS has a spare Ethernet port, configure its switch port as an access port for the management VLAN. For VLAN 37, set PVID 37 and carry VLAN 37 untagged on that port. Disable VLAN tagging on that NAS interface in DSM. Keep the NAS's regular LAN connection and default gateway on its existing port. The management port only needs an active link for macvlan. If DSM requires an address, assign a separate free management IP to the NAS port.
+
+Identify the actual Linux interface for the management port by its MAC address or link state. For example, `eth1` may correspond to LAN 2.
+
+```sh
+sudo -i
+ip link show
+ip -4 addr show
+ip route show default
+```
+
+Create the external network once and substitute your actual parent and subnet. This example uses the documentation subnet `192.0.2.0/24`. Reserve the observer IP outside DHCP. Add `--gateway YOUR_MANAGEMENT_GATEWAY` if the observer needs to reach destinations outside this subnet and you have a router on it.
+
+```sh
+docker network create --driver macvlan \
+  --subnet 192.0.2.0/24 \
+  --opt parent=eth1 \
+  wlan-observer
+```
+
+For one Ethernet cable, configure the switch port to carry the regular LAN untagged and VLAN 37 tagged. Use an existing VLAN 37 interface as the macvlan parent. On a standard Linux Ethernet interface, Docker can also create it from a parent name such as `eth0.37`. Check the actual interfaces with `ip -d link show` first, especially if DSM uses a bond or Open vSwitch. The connected switch port must allow the observer's additional MAC address. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
+
+## Configure and build
+
+Extract the source files on the NAS, including the Dockerfiles, `sources/` and `data/`. For a migration, copy your current `.env`, the contents of `config/` and, if you use the deployment feature, `deploy-ssh/`. The latter contains `id_ed25519` and `known_hosts`. For a new installation, copy `.env.example` to `.env` and generate separate values for `WEB_PASSWORD` and `OBSERVER_TOKEN` with `openssl rand -hex 24` and `openssl rand -hex 32`.
+
+Set these values in `.env`, substituting the NAS LAN address for `NAS_LAN_IP` and your reserved management address for the observer IP.
+
+```dotenv
+MONITOR_LAN_IP=NAS_LAN_IP
+MONITOR_WEB_PORT=8080
+OBSERVER_DOCKER_NETWORK=wlan-observer
+OBSERVER_IP=192.0.2.200
+OBSERVER_SYSLOG_PORT=5514
+USTEER_IPV6=0
+```
+
+The dashboard listens on the NAS LAN address and the observer receives TCP syslog and telemetry on its management address. The observer chooses its usteer interface by that address inside its container. It forwards syslog to the monitor over the project's internal Docker bridge.
+
+```sh
+cd /volume1/docker/roamwatch
+chmod 600 .env
+
+dc() {
+  if docker compose version >/dev/null 2>&1; then
+    docker compose -p openwrt-wifi-monitor -f compose.synology.yaml "$@"
+  else
+    docker-compose -p openwrt-wifi-monitor -f compose.synology.yaml "$@"
+  fi
+}
+
+dc config --quiet
+dc build
+```
+
+In the DSM GUI, you can instead use **Container Manager → Project → Create**. Select the project directory, upload `compose.synology.yaml` and use `openwrt-wifi-monitor` as the project name. Keep `.env` in the project directory. Create the macvlan network from the shell beforehand. [Synology Container Manager projects](https://kb.synology.com/en-global/DSM/help/ContainerManager/docker_project).
+
+## Cutover and checks
+
+For a migration using the same observer IP, stop the old observer before starting the Synology project. Leave the APs configured with that IP and port. If you want the previous logs, stop the old monitor as well and restore its data volume before starting the new monitor. The project uses the volume name `openwrt-wifi-monitor_monitor-data` with the project name above.
+
+On the old host, after stopping both services, create an archive of the volume. Transfer the archive privately to the project directory on the NAS.
+
+```sh
+docker run --rm -v openwrt-wifi-monitor_monitor-data:/data:ro alpine \
+  tar -C /data -czf - . > roamwatch-data.tar.gz
+```
+
+On the NAS, restore into the new, empty volume.
+
+```sh
+dc create monitor
+docker run --rm -i -v openwrt-wifi-monitor_monitor-data:/data alpine \
+  tar -C /data -xzf - < roamwatch-data.tar.gz
+```
+
+Start both services and verify the syslog listener and usteer.
+
+```sh
+dc up -d
+dc ps
+dc logs --tail 40 observer
+dc exec -T observer ubus call usteer remote_info
+```
+
+Open `http://NAS_LAN_IP:8080` and check **Live clients** and **AP telemetry**. On an OpenWrt AP run `logger -t roamwatch 'Synology syslog test'` and look for the message under **Roaming and logs → All logs**. Test the observer address from an AP in VLAN 37. Linux macvlan isolates the host's parent interface from its child, so testing from DSM itself can fail even when the APs can reach the observer. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
+
+For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](upgrade-security-candidate.md) and [HTTPS](https.md).

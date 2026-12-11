@@ -1,0 +1,34 @@
+name: openwrt-wifi-monitor
+services:
+  monitor:
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      WEB_USER: ${WEB_USER:-admin}
+      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
+      AP_TIMEZONE: ${AP_TIMEZONE:-Europe/Berlin}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      SYSLOG_MAX_ROWS: ${SYSLOG_MAX_ROWS:-250000}
+      SQLITE_MAX_MIB: ${SQLITE_MAX_MIB:-512}
+      SYSLOG_MAX_CONNECTIONS: ${SYSLOG_MAX_CONNECTIONS:-128}
+      SYSLOG_ALLOWED_SOURCES: ${SYSLOG_ALLOWED_SOURCES:-}
+      TELEMETRY_STALE_SECONDS: ${TELEMETRY_STALE_SECONDS:-30}
+      ROAM_WINDOW_SECONDS: ${ROAM_WINDOW_SECONDS:-900}
+      FRITZBOX_INTERVAL: ${FRITZBOX_INTERVAL:-90}
+    ports:
+      - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
+      - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"
+    volumes:
+      - monitor-data:/data
+      - ./config:/config:ro
+    networks:
+      backend: {}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+volumes:
+  monitor-data:
+
+networks:
+  backend: {}
