@@ -23,7 +23,9 @@ docker run --rm --network none -i -v roamwatch-restore-test:/data \
   alpine tar -C /data -xzf - < roamwatch-volume.tar.gz
 ```
 
-Recreate both monitor and observer together when upgrading from the old TCP relay. The new relay uses a shared Unix socket. In relay mode move any AP allowlist to `OBSERVER_SYSLOG_ALLOWED_SOURCES` and clear `SYSLOG_ALLOWED_SOURCES`. The external collector IP and port can stay the same. Apply the same existing Compose file list plus your private overrides. Check the dashboard and one AP's syslog before changing any AP configuration. For new source releases use `build` and `up -d --no-build`; the legacy local image archive uses different images and a different relay path.
+Recreate both monitor and observer together when upgrading from the old TCP relay. Use the base and optional Compose files from the same revision as the images, with the existing project name and your private overrides. The new relay uses a shared Unix socket. The monitor must run in relay mode and both containers must mount the same relay volume at `/run/roamwatch-relay`. If the observer logs `No such file or directory` while forwarding syslog, check these settings. A fresh usteer snapshot uses a separate HTTP connection and can still appear in the dashboard.
+
+In relay mode move any AP allowlist to `OBSERVER_SYSLOG_ALLOWED_SOURCES` and clear `SYSLOG_ALLOWED_SOURCES`. The external collector IP and port can stay the same. Check the dashboard and one AP's syslog before changing any AP configuration. For a source release, run `build` followed by `up -d --no-build` using the matching Compose files.
 
 ## Storage and privacy
 
