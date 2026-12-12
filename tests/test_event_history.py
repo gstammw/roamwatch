@@ -99,3 +99,15 @@ class EventHistoryTests(unittest.TestCase):
         monitor.initialize()
         legacy, = monitor.find_logs({}, True)
         self.assertEqual((legacy["message"], legacy["freq"], legacy["ssid"]), ("legacy", 2412, None))
+
+    def test_concurrent_batches_respect_row_limit(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with patch.object(monitor, "MAX_LOG_ROWS", 100), ThreadPoolExecutor(max_workers=4) as threads:
+            def write_batch(index):
+                monitor.store_received([self.parse(f"batch-{index}")] * 10)
+
+            list(threads.map(write_batch, range(16)))
+        with monitor.database() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0], 100)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")

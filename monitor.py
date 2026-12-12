@@ -350,7 +350,7 @@ def store_received(rows):
                 WHERE excluded.seen >= telemetry_agents.seen
                 """, agents)
 
-        write_received(write, sum(row is not None for row in rows))
+        write_received(write, sum(len(batch) for _, batch in changes) + len(agents))
 
 
 class SyslogHandler(socketserver.BaseRequestHandler):
@@ -876,6 +876,7 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "Invalid station query."})
             return
         with database() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             status, result = deployments.enqueue_station_query(conn, payload["node"], mac, payload.get("target"))
         self.send_json(status, result)
 
