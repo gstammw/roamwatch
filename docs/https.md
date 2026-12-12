@@ -34,6 +34,8 @@ Publish the monitor web port on the private IP of the RoamWatch host only. Route
 
 For the included Caddy instance, set `ROAMWATCH_HOSTNAME`, `ROAMWATCH_HTTPS_BIND_IP` and, if needed, `ROAMWATCH_HTTPS_PORT`, then add `-f compose.https.yaml`. Remove the direct monitor web mapping. The example uses Caddy's local CA. Install only the public CA certificate on clients and keep the Caddy data volume private.
 
+If Docker injects outbound proxy variables into containers, add `monitor` to `NO_PROXY` and `no_proxy` in the `https` service so Caddy reaches the monitor directly on the Compose network.
+
 For the DSM reverse proxy, serve HTTPS under a hostname covered by your certificate and forward to `http://127.0.0.1:8080`. Set `MONITOR_LAN_IP=127.0.0.1` and check its actual reachability from the LAN. Docker versions before 28 can expose ports published to loopback to devices in the same Layer-2 network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ## Verify the setup
