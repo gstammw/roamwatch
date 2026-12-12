@@ -9,9 +9,11 @@ For a source archive, use `git archive` of the approved commit or tag and verify
 Complete these with a repository administrator before announcing the release.
 
 1. In **Settings → Rules → Rulesets**, add a branch ruleset for the default branch. Require a pull request and successful source checks. Restrict destructive updates. Apply a tag ruleset to protect the release tag pattern `v*` against deletion or replacement. Retain the maintainers' ability to create planned release tags.
-2. In **Settings → Security → Advanced Security**, review the dependency graph and Dependabot alerts. Enable supported alerts and security updates. Add CI action and image update review as appropriate for the release cadence. Image packages still need the independent image scan.
+2. In **Settings → Security → Advanced Security**, enable the dependency graph, Dependabot alerts and supported security updates. The repository configuration also schedules monthly Actions and Docker base-image version updates. Confirm that the configuration is present on the default branch. Image packages still need the independent image scan.
 3. Review Secret scanning and push protection in the same security settings. Check the plan and repository visibility for available controls. Review findings with full redaction and confirm which commit identities may be disclosed. A mailmap leaves historical identities in Git objects.
 4. After the owner approves public visibility, enable Private vulnerability reporting under **Settings → Security → Advanced Security**. Confirm that the public Security tab offers **Report a vulnerability**. Keep the confidential contact in SECURITY.md operational.
 5. Check the README, source archive, license, screenshots and release notes from a signed-out browser. Verify checksums and ensure that links point to the approved tag. Review current Actions logs and artifacts along with repository contents.
+
+The CodeQL workflow analyzes Python and JavaScript when the repository is public. Review its first submission in the Security tab. For private CodeQL scans, first confirm that the repository's plan covers Code Security, then adjust the workflow's visibility condition. Use the committed workflow as the advanced setup.
 
 [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)

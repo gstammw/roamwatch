@@ -25,6 +25,8 @@ docker run --rm --network none -i -v roamwatch-restore-test:/data \
 
 Recreate both monitor and observer together when upgrading from the old TCP relay. Use the base and optional Compose files from the same revision as the images, with the existing project name and your private overrides. The new relay uses a shared Unix socket. The monitor must run in relay mode and both containers must mount the same relay volume at `/run/roamwatch-relay`. If the observer logs `No such file or directory` while forwarding syslog, check these settings. A fresh usteer snapshot uses a separate HTTP connection and can still appear in the dashboard.
 
+The dashboard reports the observer heartbeat and syslog relay separately. **Syslog relay: Reachable** means the observer could connect to the Unix socket. Verify a fresh AP heartbeat or syslog marker to check the full route from an AP. An older observer may report the relay as **Unknown**. The Compose regression test starts the two containers with the relay volume absent, checks the warning, then restores the matching Compose configuration and verifies TCP syslog delivery.
+
 In relay mode move any AP allowlist to `OBSERVER_SYSLOG_ALLOWED_SOURCES` and clear `SYSLOG_ALLOWED_SOURCES`. The external collector IP and port can stay the same. Check the dashboard and one AP's syslog before changing any AP configuration. For a source release, run `build` followed by `up -d --no-build` using the matching Compose files.
 
 ## Storage and privacy
@@ -47,3 +49,11 @@ Keep web credentials, observer token, router credentials and SSH material separa
 4. For rotation, stage a separate observer key directory, enroll with the existing administrator identity, verify the host key and a restricted action, and revoke the previous key. Update the observer bind mount using your regular private Compose flags. Recheck a read-only station query on a test AP before rollout.
 
 `ROAM_TARGET_BSSIDS` optionally restricts observed target radios using a comma-separated BSSID list. The default accepts valid, fresh reports from radios on the same SSID. Target radios need no SSH key because the request is sent on the enrolled source AP. Neither this option nor discovery authorizes new SSH targets. Keep the management segment restricted to trusted peers. Intentional steering should use a single unambiguous source and 802.11v-capable client.
+
+## Verify the restricted SSH path on an OpenWrt AP
+
+1. In **AP telemetry**, confirm that the deployment worker is ready and the test AP has a recent report.
+2. Connect a test device to that AP. In **Live clients**, filter by the AP and open **Station details** for the test device. Keep it associated while the dialog reads the result.
+3. Check that the dialog shows **Hostapd station details** or **Hostapd ubus (limited details)**. Either result exercises the observer's restricted SSH key and the AP's station command. This is a read-only check.
+
+If the dialog asks for re-enrollment, run the documented enrollment helper with the administrator key and the source revision of the running observer before retrying. Record the AP model, OpenWrt version, candidate revision and result. Use synthetic or redacted client identifiers in a shared report.

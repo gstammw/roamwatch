@@ -412,11 +412,22 @@ def observer_state(snapshot, received, aliases, radio_names):
         counts[mac] = counts.get(mac, 0) + 1
     for client in clients:
         client["ambiguous"] = counts[client["mac"]] > 1
+    relay = snapshot.get("syslog_relay")
     return {
         "received": received, "stale": time.time() - received > STALE_SECONDS,
+        "syslog_relay": relay if relay in ("disabled", "reachable", "unreachable") else "unknown",
         "unique_clients": len(counts), "stale_after_seconds": STALE_SECONDS,
         "nodes": sorted(nodes.values(), key=lambda row: (row["ap"], row["radio"])),
         "clients": sorted(clients, key=lambda row: (row["ap"], row["mac"])),
+    }
+
+
+def connection_health(observer, enabled):
+    online = observer is not None and not observer["stale"]
+    return {
+        "observer": "online" if online else "offline" if enabled else "disabled",
+        "syslog_mode": syslog_mode(),
+        "syslog_relay": observer["syslog_relay"] if online else "unknown",
     }
 
 
@@ -534,8 +545,9 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
             observer = observer_state(payload, snapshot["received"], aliases, radio_names)
         access_points = access_point_inventory(conn, logs, observer["nodes"] if observer else [],
                                                radio_names, aliases, deployments, targets)
+    health = connection_health(observer, observer_enabled)
     if include_topology:
-        return {"access_points": wireless_topology(access_points, observer)}
+        return {"access_points": wireless_topology(access_points, observer), "health": health}
     ssids = {row["ssid"] for row in radios if row["ssid"]} | historical_ssids
     if observer:
         now = time.time()
@@ -559,6 +571,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
         "ssids": sorted(ssids, key=lambda name: (name.casefold(), name)),
         "observer_enabled": observer_enabled,
         "observer": observer,
+        "health": health,
         "storage": storage_status(),
     }
     if include_client_names:
@@ -590,10 +603,12 @@ def deployment_overview(conn, aliases, deployments, observer_enabled):
     names = dict(conn.execute("SELECT bssid, ap FROM radios"))
     syslog = conn.execute("SELECT DISTINCT ap FROM logs").fetchall()
     snapshot = conn.execute("SELECT received, snapshot FROM observer WHERE id=1").fetchone() if observer_enabled else None
-    nodes = []
+    observer = None
     if snapshot:
         payload = dict(json.loads(snapshot["snapshot"]), get_clients={})
-        nodes = observer_state(payload, snapshot["received"], aliases, names)["nodes"]
+        observer = observer_state(payload, snapshot["received"], aliases, names)
+    nodes = observer["nodes"] if observer else []
+    status["health"] = connection_health(observer, observer_enabled)
     status["access_points"] = access_point_inventory(
         conn, syslog, nodes, names, aliases, deployments, {ap["ip"]: ap["name"] for ap in targets})
     status["history"] = [dict(row) for row in conn.execute("""
@@ -945,11 +960,16 @@ def expire_metrics(stop):
         METRICS.expire()
 
 
-@contextmanager
-def syslog_receiver():
+def syslog_mode():
     mode = os.environ.get("SYSLOG_MODE", "direct")
     if mode == "auto":
         mode = "relay" if int(os.environ.get("OBSERVER_SYSLOG_PORT", "0")) else "direct"
+    return mode
+
+
+@contextmanager
+def syslog_receiver():
+    mode = syslog_mode()
     limit = int(os.environ.get("SYSLOG_MAX_CONNECTIONS", "128"))
     if mode == "relay":
         if os.environ.get("SYSLOG_ALLOWED_SOURCES", "").strip():

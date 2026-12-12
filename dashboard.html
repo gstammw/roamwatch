@@ -142,6 +142,7 @@ button.link,a.log-link{color:#9ac6fa} th,td{border-color:#38485e}.ft{color:#a8e7
   <a href="#telemetry" id="telemetry-link">AP telemetry</a>
 </nav>
 <p class="muted" id="source">Loading AP status…</p>
+<p class="muted" id="connection-health" role="status" hidden></p>
 <p id="storage-warning" class="warning" role="status" hidden></p>
 <div id="overview">
 <section aria-labelledby="live-title">
@@ -700,6 +701,20 @@ function showFritzStatus({configuration_error = false, routers = []} = {}) {
         }
     }
 }
+function showConnectionHealth(health) {
+    const element = field('connection-health');
+    element.hidden = !health || selectedView === 'statistics';
+    if (!health) return;
+    const observer = {online: 'Online', offline: 'Offline', disabled: 'Disabled'}[health.observer];
+    const relay = {reachable: 'Reachable', unreachable: 'Unreachable', disabled: 'Disabled', unknown: 'Unknown'}[health.syslog_relay];
+    const unexpectedDirect = health.syslog_mode === 'direct' && ['reachable', 'unreachable'].includes(health.syslog_relay);
+    const direct = health.syslog_mode === 'direct' ? ' · Monitor input: direct TCP' : '';
+    const text = `Observer: ${observer} · Syslog relay: ${relay}${direct}`;
+    const failed = health.syslog_relay === 'unreachable' || unexpectedDirect ||
+        (health.syslog_mode === 'relay' && health.syslog_relay !== 'reachable');
+    element.className = failed ? 'warning' : 'muted';
+    if (element.textContent !== text) element.textContent = text;
+}
 function showStorage(status = {}) {
     const warning = field('storage-warning');
     const {dropped = 0, evicted_for_space: evicted = 0, last_pressure: at, last_error: error} = status;
@@ -720,6 +735,7 @@ function showDeployments(status) {
         name:ap.name, ip:ap.ip, log_ap:ap.name, state:'unreported'
     }));
     if (selectedView === 'telemetry') showAPReportCount(inventory);
+    showConnectionHealth(status.health);
     showStorage(status.storage);
     const signature = JSON.stringify({...status, storage: undefined});
     if (signature === deploymentSignature) return;
@@ -1167,6 +1183,7 @@ function showView() {
         else field(page + '-link').removeAttribute('aria-current');
     }
     field('source').hidden = !hasInventory && selectedView !== 'telemetry';
+    field('connection-health').hidden = selectedView === 'statistics' || !field('connection-health').textContent;
     if (previousView !== selectedView) window.scrollTo(0, 0);
     if (selectedView === 'logs' && activeLogHash !== location.hash) {
         activeLogHash = location.hash;
@@ -1199,6 +1216,7 @@ async function refreshStatus() {
         const path = {overview:'/api/status', logs:'/api/status?clients=0', aps:'/api/status?view=aps'};
         const status = await get(path[view]);
         if (view !== selectedView) return;
+        showConnectionHealth(status.health);
         if (status.storage) showStorage(status.storage);
         if (view === 'aps') showTopology(status.access_points);
         else {
@@ -1208,6 +1226,7 @@ async function refreshStatus() {
         }
     } catch {
         if (view !== selectedView) return;
+        showConnectionHealth(null);
         if (view === 'aps') {
             field('radio-state').textContent = 'Could not load radio data.';
             return;

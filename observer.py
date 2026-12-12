@@ -22,6 +22,18 @@ LOG = logging.getLogger("usteer-observer")
 INTERNAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def syslog_relay_status(enabled):
+    if not enabled:
+        return "disabled"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
+            monitor.settimeout(0.5)
+            monitor.connect(RELAY_SOCKET)
+    except OSError:
+        return "unreachable"
+    return "reachable"
+
+
 class SyslogRelayHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(900)
@@ -107,6 +119,7 @@ def main():
     endpoint = os.environ.get("OBSERVER_URL", "http://monitor:8080/api/observer")
     token = os.environ["OBSERVER_TOKEN"]
     interval = float(os.environ.get("OBSERVER_INTERVAL", "3"))
+    relay_enabled = int(os.environ.get("OBSERVER_SYSLOG_PORT", "0")) != 0
     socket_path = Path("/var/run/ubus/ubus.sock")
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     socket_path.unlink(missing_ok=True)
@@ -136,6 +149,7 @@ def main():
                         if bus.poll() is not None or daemon.poll() is not None:
                             raise RuntimeError("ubusd oder usteerd wurde beendet")
                         snapshot = {method: ubus(method) for method in ("remote_info", "get_clients")}
+                        snapshot["syslog_relay"] = syslog_relay_status(relay_enabled)
                         deployment = worker.report()
                         try:
                             response = report(endpoint, token, {**snapshot, **deployment})
