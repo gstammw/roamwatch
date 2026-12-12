@@ -1,4 +1,6 @@
 #!/bin/sh
+# Required Notice: Copyright (c) 2026 Gunther Stammwitz
+# License: https://polyformproject.org/licenses/noncommercial/1.0.0
 # Push station metrics to the monitor using its management TCP endpoint.
 target=${1:-}
 port=${2:-5514}

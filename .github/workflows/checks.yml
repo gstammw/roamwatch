@@ -3,6 +3,7 @@ name: Source and image checks
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ jobs:
       - run: sh tests/check-docker-context.sh
 
   images:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: source
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -39,7 +40,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: docker build --file "$DOCKERFILE" --tag "$IMAGE" .
+      - name: Build and record the runtime image
+        run: |
+          docker build --pull --file "$DOCKERFILE" --tag "$IMAGE" .
+          docker image inspect --format '{{.Id}}' "$IMAGE" > image-id.txt
+          docker run --rm --network none --entrypoint dpkg-query "$IMAGE" -W > package-versions.txt
+          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
         env:
           DOCKERFILE: ${{ matrix.dockerfile }}
           IMAGE: roamwatch-${{ matrix.service }}:check
@@ -53,7 +59,11 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: grype-${{ matrix.service }}
-          path: grype-results.json
+          path: |
+            grype-results.json
+            image-id.txt
+            package-versions.txt
+            source-commit.txt
           if-no-files-found: error
       - name: Enforce image severity threshold
         run: |
@@ -63,6 +73,9 @@ jobs:
           from pathlib import Path
 
           report = json.loads(Path('grype-results.json').read_text())
+          image_id = Path('image-id.txt').read_text().strip()
+          if report['source']['target']['imageID'] != image_id or not isinstance(report['matches'], list):
+              raise SystemExit('Scan does not describe the built image')
           counts = Counter(match['vulnerability']['severity'].lower() for match in report['matches'])
           print('Severity counts:', dict(sorted(counts.items())))
           raise SystemExit(int(bool(counts['high'] or counts['critical'])))

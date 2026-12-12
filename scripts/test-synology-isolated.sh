@@ -19,6 +19,7 @@ cleanup() {
         done
     fi
     docker rm -f "$observer" "$monitor" >/dev/null 2>&1 || true
+    docker volume rm "$prefix-relay" >/dev/null 2>&1 || true
     docker network rm "$prefix" >/dev/null 2>&1 || true
     docker image rm "$observer_image" "$monitor_image" >/dev/null 2>&1 || true
 }
@@ -42,11 +43,16 @@ export DOCKER_BUILDKIT
 docker build --tag "$monitor_image" .
 docker build --file Dockerfile.observer --tag "$observer_image" .
 docker network create --driver bridge --internal "$prefix" >/dev/null
-docker run --detach --init --name "$monitor" --network "$prefix" --network-alias monitor \
+docker run --detach --init --cap-drop ALL --security-opt no-new-privileges \
+    --pids-limit 192 --memory 512m --volume "$prefix-relay:/run/roamwatch-relay" \
+    --name "$monitor" --network "$prefix" --network-alias monitor \
     --env WEB_USER=smoke --env "WEB_PASSWORD=$password" --env "OBSERVER_TOKEN=$token" \
-    --env AP_TIMEZONE=UTC "$monitor_image" >/dev/null
-docker run --detach --init --name "$observer" --network "$prefix" --network-alias observer \
+    --env SYSLOG_MODE=relay --env AP_TIMEZONE=UTC "$monitor_image" >/dev/null
+docker run --detach --init --cap-drop ALL --security-opt no-new-privileges --group-add 10001 \
+    --pids-limit 176 --memory 256m --volume "$prefix-relay:/run/roamwatch-relay:ro" \
+    --name "$observer" --network "$prefix" --network-alias observer \
     --env "OBSERVER_TOKEN=$token" --env USTEER_INTERFACE=auto --env OBSERVER_SYSLOG_PORT=5514 \
+    --env OBSERVER_SYSLOG_ALLOWED_SOURCES="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$monitor")" \
     --entrypoint sh "$observer_image" -ec '
         OBSERVER_IP=$(python -c "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((\"monitor\", 5514)); print(s.getsockname()[0])")
         export OBSERVER_IP
@@ -108,6 +114,21 @@ with socket.create_connection(("observer", 5514), timeout=5) as relay:
     relay.sendall(f"<13>{timestamp} smoke-ap roamwatch: {marker}\n".encode())
 wait_for(lambda: get(f"/api/logs?q={marker}"), "the test message via the observer syslog relay")
 print("PASS: TCP syslog through the observer relay into the monitor database")
+try:
+    with socket.create_connection(("monitor", 5514), timeout=3):
+        raise SystemExit("Direct TCP syslog must be disabled in relay mode")
+except ConnectionRefusedError:
+    print("PASS: Monitor has no direct TCP syslog listener in relay mode")
+PY
+
+docker exec -i "$observer" python - <<'PY'
+import socket
+with socket.create_connection(("observer", 5514), timeout=3) as sock:
+    try:
+        assert sock.recv(1) == b"", "Observer accepted an out-of-scope peer"
+    except ConnectionResetError:
+        pass
+print("PASS: Observer rejects an out-of-scope peer")
 PY
 
 docker exec "$observer" ubus call usteer remote_info >/dev/null

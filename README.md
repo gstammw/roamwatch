@@ -43,7 +43,7 @@ chmod 755 config
 openssl rand -hex 24
 ```
 
-Set `WEB_PASSWORD` in `.env` to the generated value. `MONITOR_LAN_IP` defaults to loopback for local access. If APs send syslog directly to the monitor, use a host address reachable from the APs and follow the reverse proxy guide to keep the web port private. The monitor runs as UID 10001 and needs read access to the mounted configuration.
+Set `WEB_PASSWORD` in `.env` to the generated value. Web and syslog host ports default to loopback. For direct AP syslog, set `MONITOR_SYSLOG_LAN_IP` to the Docker host's AP-facing address and `SYSLOG_ALLOWED_SOURCES` to the AP addresses or tightly scoped IPv4 CIDRs. Use the same receiver address in the OpenWrt commands below. The monitor runs as UID 10001 and needs read access to the mounted configuration.
 
 ```sh
 docker compose up -d --build
@@ -65,7 +65,7 @@ uci commit system
 logger -t wifi-monitor 'Syslog test'
 ```
 
-Search for `Syslog test` under **Roaming and logs → All logs**. Logs are stored in the `monitor-data` volume. `RETENTION_DAYS` applies to receipt or import time. Cleanup runs at process startup and hourly.
+Search for `Syslog test` under **Roaming and logs → All logs**. Logs are stored in the `monitor-data` volume. `RETENTION_DAYS` applies to receipt or import time. Cleanup runs at startup and every five minutes, with shorter intervals while draining expired logs. See [retention, upgrades and recovery](docs/operations.md).
 
 ## 2. Add the usteer observer
 
@@ -95,14 +95,14 @@ For VLAN 37 tagged at the Docker host, for example, use a parent such as `eth0.3
 Generate `OBSERVER_TOKEN` with `openssl rand -hex 32` and add it to `.env` along with your network settings.
 
 ```dotenv
-MONITOR_LAN_IP=192.0.2.10
 OBSERVER_DOCKER_NETWORK=wlan-observer
 OBSERVER_IP=192.0.2.200
 OBSERVER_INTERFACE=management
 OBSERVER_SYSLOG_PORT=5514
+OBSERVER_SYSLOG_ALLOWED_SOURCES=192.0.2.101,192.0.2.102
 ```
 
-`OBSERVER_INTERFACE` is the interface **inside the container**. With `OBSERVER_SYSLOG_PORT` enabled, APs can send TCP syslog to the observer's fixed IP. The observer relays it to the monitor over the internal Compose network. In the example above, use `192.0.2.200:5514` on the APs if you choose this route.
+`OBSERVER_INTERFACE` is the interface **inside the container**. With `OBSERVER_SYSLOG_PORT` enabled, APs can send TCP syslog to the observer's fixed IP. The observer relays it through a Unix socket on a volume shared only by the two services. The monitor opens no TCP syslog listener in this mode. In the example above, use `192.0.2.200:5514` on the APs if you choose this route.
 
 ```sh
 docker compose -f compose.yaml -f compose.observer.yaml up -d --build
@@ -113,7 +113,7 @@ If the observer sees no APs, check its Docker network, the APs' usteer interface
 
 For a dedicated web UI address, set `MONITOR_CONTAINER_IP` and `MONITOR_DOCKER_NETWORK` and include `-f compose.lan.yaml` in your Compose commands.
 
-Filter syslog at the observer when using a relay and leave the monitor's direct syslog allowlist unset for the internal relay connection.
+In relay mode clear `SYSLOG_ALLOWED_SOURCES` and set `OBSERVER_SYSLOG_ALLOWED_SOURCES`. A conflicting direct allowlist stops startup. Set `OBSERVER_SYSLOG_PORT=0` on both services via Compose to run an observer alongside direct syslog. [Two installation profiles and HTTPS](docs/quickstart.md)
 
 ## 3. Enroll APs for telemetry and roaming requests
 
@@ -137,8 +137,8 @@ Open **AP telemetry** and select **Deploy telemetry** or **Deploy to all APs**. 
 
 ## Read roaming and client data
 
-- **Live clients** counts each MAC once. Smaller screens use client cards with AP and SSID filters and sorting above them. If several radios report the same MAC as connected, **Multiple reports** lists each report with its radio, signal, and age when available.
-- **Roaming and logs** filters by AP, SSID, MAC, and time. An `auth_alg=ft` connection event is evidence of a logged FT transition. A negotiated FT-capable AKM in **Station details** describes the current association's security.
+- **Live clients** shows one row per MAC. It picks the newest matching report, then stronger signal, then radio name for ties. The AP and SSID filters also search the other reports. Smaller screens use client cards with AP and SSID filters and sorting above them. If several radios report the same MAC as connected, **Multiple reports** lists each report with its radio, signal, and age when available.
+- **Roaming and logs** filters by AP, SSID, MAC, and time. An `auth_alg=ft` connection event is evidence of a logged FT transition. A negotiated FT-capable AKM in **Station details** describes the current association's security. Events retain the most recent matching BSS report available when they arrived. Older and imported events can have an unknown SSID.
 - **⇄ → Request roam** recommends a target from eligible same-SSID radios using 802.11v. Targets are based on recent sightings by the APs. Older and missing sightings are shown in the dialog. The client decides whether to move.
 - **Access points** shows known radios, channels, and reported AP channel widths. **Statistics** summarizes observed BSS changes, FT events, and diagnostic logs.
 - **AP telemetry** shows the last agent report and its reporting status in the deployment table, including APs that have yet to be enrolled. Select an AP name to open its filtered logs.
@@ -146,6 +146,8 @@ Open **AP telemetry** and select **Deploy telemetry** or **Deploy to all APs**. 
 - **AP telemetry → FRITZ!Box TR-064** shows the result of the last check and the last successful refresh for each configured router. For an access denial, check the router's TR-064 credentials and user permissions. For a timeout or unreachable router, check connectivity from the monitor and whether TR-064 is enabled. Restart the monitor after editing `fritzboxes.json`.
 
 ## Configuration and upgrades
+
+See [operational limits, backup, rollback and revocation](docs/operations.md).
 
 Keep your site's settings and SSH material on the installation host. [Local installation files and Git hooks](docs/local-installation-files.md)
 

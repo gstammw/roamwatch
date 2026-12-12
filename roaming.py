@@ -36,19 +36,13 @@ def log_comment(row):
     return None
 
 
-def build_statistics(rows, radios):
+def build_statistics(rows):
     clients = defaultdict(lambda: {"switches": 0, "ft": 0, "non_ft": 0, "ack": 0, "key": 0})
     networks = defaultdict(lambda: {"connections": 0, "switches": 0, "ft": 0, "non_ft": 0})
     last = {}
-    known_ft = {radio["ssid"] for radio in radios.values() if radio.get("ft_enabled") == 1}
-    known_ft.update(
-        radio["ssid"] for row in rows
-        if row["auth"] == "ft" and (radio := radios.get((row["ap"].lower(), row["bss"])))
-        and radio.get("ssid")
-    )
     for row in rows:
         mac = row["mac"]
-        bss = (row["ap"].lower(), row["bss"])
+        bss = row["bssid"] or (row["ap"].lower(), row["bss"])
         if row["kind"] != "connected":
             text = row["message"].lower()
             if "did not acknowledge authentication response" in text:
@@ -56,7 +50,7 @@ def build_statistics(rows, radios):
             if "key addition failed" in text:
                 clients[mac]["key"] += 1
             continue
-        ssid = radios.get(bss, {}).get("ssid")
+        ssid = row["ssid"]
         network = networks[ssid or "Unknown SSID"]
         network["connections"] += 1
         if row["auth"] == "ft":
@@ -73,7 +67,7 @@ def build_statistics(rows, radios):
         network["switches"] += 1
         if row["auth"] in ("open", "sae", "shared", "fils"):
             network["non_ft"] += 1
-            if radios[bss].get("ft_enabled") == 1 or (radios[bss].get("ft_enabled") is None and ssid in known_ft):
+            if row["ft_enabled"] == 1:
                 clients[mac]["non_ft"] += 1
 
     top = [

@@ -1,0 +1,4 @@
+services:
+  monitor:
+    ports: !override
+      - "${MONITOR_SYSLOG_LAN_IP:-${MONITOR_LAN_IP:-127.0.0.1}}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"

@@ -3,6 +3,7 @@ services:
     environment:
       TELEMETRY_DEPLOY: "1"
   observer:
+    cap_add: [DAC_OVERRIDE]
     environment:
       TELEMETRY_DEPLOY: "1"
       TELEMETRY_INTERVAL: ${TELEMETRY_INTERVAL:-8}

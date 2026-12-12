@@ -21,6 +21,9 @@ SCHEMA = """
     CREATE TABLE IF NOT EXISTS telemetry_agents (
         ap TEXT PRIMARY KEY, version TEXT NOT NULL, seen REAL NOT NULL, period INTEGER NOT NULL, hostname TEXT
     );
+    CREATE TABLE IF NOT EXISTS action_history (
+        id INTEGER PRIMARY KEY, at REAL NOT NULL, ap TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS station_queries (
         id TEXT PRIMARY KEY, ap TEXT NOT NULL, iface TEXT NOT NULL, mac TEXT NOT NULL,
         created REAL NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, result TEXT, steer TEXT
@@ -30,6 +33,10 @@ STATION_TIMEOUT = 25
 SIGHTING_MAX_AGE = int(os.environ.get("ROAM_CANDIDATE_MAX_AGE_SECONDS", "30"))
 if SIGHTING_MAX_AGE < 1:
     raise ValueError("ROAM_CANDIDATE_MAX_AGE_SECONDS must be positive.")
+ACTION_HISTORY_DAYS = int(os.environ.get("ACTION_HISTORY_DAYS", "7"))
+ACTION_HISTORY_LIMIT = 500
+if not 1 <= ACTION_HISTORY_DAYS <= 90:
+    raise ValueError("ACTION_HISTORY_DAYS must be between 1 and 90")
 HOSTAPD_INTERFACE = re.compile(r"hostapd\.[A-Za-z0-9_.-]{1,32}")
 
 
@@ -68,14 +75,52 @@ def agent_reports(conn, now):
     """, (now,)))
 
 
+def station_associations(snapshot, mac):
+    # Some peers serialize a MAC with uppercase hexadecimal digits.
+    clients = snapshot["get_clients"]
+    lower, upper = clients.get(mac.lower()), clients.get(mac.upper())
+    if not isinstance(upper, dict):
+        return lower if isinstance(lower, dict) else {}
+    if not isinstance(lower, dict) or upper is lower:
+        return upper
+    combined = dict(upper)
+    for node, row in lower.items():
+        previous = combined.get(node)
+        if not isinstance(previous, dict) or previous.get("connected") != 1:
+            combined[node] = row
+    return combined
+
+
 def connected_nodes(snapshot, mac):
-    associations = snapshot["get_clients"].get(mac)
-    if not isinstance(associations, dict):
-        return []
-    return [node for node, row in associations.items() if isinstance(row, dict) and row.get("connected") == 1]
+    return [node for node, row in station_associations(snapshot, mac).items()
+            if isinstance(row, dict) and row.get("connected") == 1]
 
 
-def station_candidates(snapshot, received, node, mac, now, *, include_old=False):
+def allowed_steering_targets(value):
+    targets = set()
+    for entry in value.split(","):
+        if not entry.strip():
+            continue
+        if not (bssid := canonical_mac(entry.strip())):
+            raise ValueError("ROAM_TARGET_BSSIDS must contain only comma-separated BSSIDs")
+        targets.add(bssid)
+    return frozenset(targets)
+
+
+def prune_actions(conn, now):
+    conn.execute("DELETE FROM action_history WHERE at < ?", (now - ACTION_HISTORY_DAYS * 86400,))
+    conn.execute("""
+        DELETE FROM action_history WHERE id <= (SELECT max(id) FROM action_history) - ?
+    """, (ACTION_HISTORY_LIMIT,))
+
+
+def record_action(conn, now, ap, action, result):
+    conn.execute("INSERT INTO action_history (at, ap, action, result) VALUES (?, ?, ?, ?)",
+                 (now, ap, action, result))
+    prune_actions(conn, now)
+
+
+def station_candidates(snapshot, received, node, mac, now, *, include_old=False, allowed_bssids=()):
     source = snapshot["remote_info"].get(node)
     if not isinstance(source, dict) or node not in connected_nodes(snapshot, mac):
         return []
@@ -84,7 +129,7 @@ def station_candidates(snapshot, received, node, mac, now, *, include_old=False)
         return []
     source_bssid = canonical_mac(source.get("bssid"))
     candidates = []
-    for name, seen in snapshot["get_clients"][mac].items():
+    for name, seen in station_associations(snapshot, mac).items():
         remote = snapshot["remote_info"].get(name)
         if name == node or not isinstance(seen, dict) or not isinstance(remote, dict) or remote.get("ssid") != ssid:
             continue
@@ -98,7 +143,7 @@ def station_candidates(snapshot, received, node, mac, now, *, include_old=False)
             continue
         report = remote.get("rrm_nr")
         nr = None
-        if (isinstance(report, list) and len(report) >= 3 and canonical_mac(report[0]) == bssid
+        if ((not allowed_bssids or bssid in allowed_bssids) and isinstance(report, list) and len(report) >= 3 and canonical_mac(report[0]) == bssid
                 and report[1] == ssid and neighbor_report(report[2], bssid)):
             nr = report[2].lower()
         candidates.append({"node": name, "bssid": bssid, "signal": signal,
@@ -131,11 +176,11 @@ def steering_block_reason(snapshot, node, mac, targets):
     return None
 
 
-def steer_payload(snapshot, received, node, mac, target, now):
+def steer_payload(snapshot, received, node, mac, target, now, allowed_bssids=()):
     source_bssid = steering_source_bssid(snapshot, node, mac)
     if not source_bssid:
         return None
-    for candidate in station_candidates(snapshot, received, node, mac, now):
+    for candidate in station_candidates(snapshot, received, node, mac, now, allowed_bssids=allowed_bssids):
         if candidate["node"] == target and candidate["nr"]:
             return {"node": node, "target": target, "source_bssid": source_bssid,
                     "target_bssid": candidate["bssid"], "nr": candidate["nr"]}
@@ -148,6 +193,7 @@ class Deployments:
         self.freshness = freshness
         self.csrf = secrets.token_urlsafe(32)
         self.config = Path(config)
+        self.allowed_bssids = allowed_steering_targets(os.environ.get("ROAM_TARGET_BSSIDS", ""))
 
     def read_targets(self):
         try:
@@ -165,12 +211,15 @@ class Deployments:
         return targets, None
 
     def expire(self, conn, now):
-        conn.execute("""
+        expired = conn.execute("""
             UPDATE telemetry_deployments SET state = 'error', updated = ?, detail =
               CASE state WHEN 'running' THEN 'Result missing. Check the AP before retrying.'
                          ELSE 'Observer did not pick up the job.' END
             WHERE (state = 'running' AND updated < ?) OR (state = 'queued' AND updated < ?)
-        """, (now, now - 90, now - 1800))
+            RETURNING ap
+        """, (now, now - 90, now - 1800)).fetchall()
+        for row in expired:
+            record_action(conn, now, row["ap"], "Deployment", "Expired")
 
     def observer_status(self, conn, now):
         row = conn.execute("SELECT received, snapshot FROM observer WHERE id = 1").fetchone()
@@ -249,10 +298,9 @@ class Deployments:
         if target is not None:
             if snapshot.get("station_steering") is not True:
                 return 409, {"error": "The observer does not support roaming requests."}
-            if not (steer := steer_payload(snapshot, row["received"], node, mac, target, now)):
+            if not (steer := steer_payload(snapshot, row["received"], node, mac, target, now, self.allowed_bssids)):
                 return 409, {"error": "The source or target is no longer eligible. Refresh the candidate list."}
             steer = json.dumps(steer)
-        conn.execute("DELETE FROM station_queries WHERE created < ?", (now - 300,))
         pending = conn.execute("""
             SELECT id, ap, iface, mac, steer FROM station_queries WHERE created >= ? AND result IS NULL LIMIT 1
         """, (now - STATION_TIMEOUT,)).fetchone()
@@ -273,8 +321,13 @@ class Deployments:
         if isinstance(result, dict) and isinstance(result.get("id"), str):
             serialized = json.dumps(result)
             if len(serialized) <= 2048:
-                conn.execute("UPDATE station_queries SET result = ? WHERE id = ? AND claimed = 1 AND result IS NULL",
-                             (serialized, result["id"]))
+                completed = conn.execute("""
+                    UPDATE station_queries SET result = ? WHERE id = ? AND claimed = 1 AND result IS NULL
+                    RETURNING ap, steer
+                """, (serialized, result["id"])).fetchone()
+                if completed and completed["steer"]:
+                    record_action(conn, now, completed["ap"], "Steering",
+                                  "Request sent" if result.get("sent") is True else "Failed")
         if snapshot.get("deploy_status") != "ready" or snapshot.get("station_idle") is not True:
             return None
         targets, _ = self.read_targets()
@@ -287,10 +340,11 @@ class Deployments:
                 job = dict(row)
                 if queued := job.pop("steer"):
                     steer = json.loads(queued)
-                    fresh = steer_payload(snapshot, now, steer["node"], row["mac"], steer["target"], now)
+                    fresh = steer_payload(snapshot, now, steer["node"], row["mac"], steer["target"], now, self.allowed_bssids)
                     if snapshot.get("station_steering") is not True or fresh != steer:
                         error = json.dumps({"error": "The association or candidate changed before sending the request."})
                         conn.execute("UPDATE station_queries SET result = ? WHERE id = ?", (error, row["id"]))
+                        record_action(conn, now, row["ap"], "Steering", "Candidate changed")
                         continue
                     job["steer"] = steer
                 return job
@@ -308,6 +362,8 @@ class Deployments:
                 WHERE id = ? AND state = 'running'
                 RETURNING ap
             """, ("success" if result["ok"] else "error", now, result["detail"][-2500:], result["id"])).fetchone()
+            if completed:
+                record_action(conn, now, completed["ap"], "Deployment", "Installed" if result["ok"] else "Failed")
             if completed and result["ok"]:
                 conn.execute("""
                     INSERT INTO telemetry_installs (ap, version) VALUES (?, ?)

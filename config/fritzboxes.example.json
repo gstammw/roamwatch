@@ -1,7 +1,8 @@
 [
   {
-    "url": "http://192.0.2.1:49000",
+    "url": "https://fritz.example:49443",
     "username": "wifi-monitor",
-    "password_file": "/config/fritzbox-lan.password"
+    "password_file": "/config/fritzbox-lan.password",
+    "ca_file": "/config/fritzbox-lan-ca.crt"
   }
 ]

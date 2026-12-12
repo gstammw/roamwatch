@@ -17,14 +17,7 @@ docker compose -p openwrt-wifi-monitor -f compose.yaml -f compose.observer.yaml 
   -f compose.proxy-network.yaml -f compose.proxy-private.yaml up -d
 ```
 
-Keep your existing project name and any `--env-file` or `compose.deploy.yaml` arguments. If APs send syslog directly to the monitor, keep the `5514/tcp` mapping and remove only the web mapping. With Compose 2.36 or newer, place this override in your local installation directory and use it in place of `compose.proxy-private.yaml`:
-
-```yaml
-services:
-  monitor:
-    ports: !override
-      - "${MONITOR_LAN_IP:?Set the syslog bind address}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"
-```
+Keep your existing project name and any `--env-file` or `compose.deploy.yaml` arguments. If APs send syslog directly to the monitor, use `compose.proxy-direct.yaml` in place of `compose.proxy-private.yaml`. Set `MONITOR_SYSLOG_LAN_IP` and `SYSLOG_ALLOWED_SOURCES`.
 
 On older Synology Compose versions that lack the override tags, remove the monitor's web port mapping from the base file and preserve any required direct syslog mapping.
 
@@ -54,3 +47,6 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://roamwatch.home.arpa/ap
 ```
 
 With the included Traefik and Caddy examples the expected codes are `401`, `200` and `404`. Also check that port 8080 is unreachable directly from a regular LAN client and that AP telemetry and syslog continue to arrive. Keep proxy access logs private and avoid recording authorization headers.
+
+
+For shared administration, configure request limits at the reverse proxy and consider MFA at your VPN or identity-aware gateway. With Traefik, you can add a `rateLimit` middleware to the dashboard router. Start with `average: 10`, `period: 1s` and `burst: 30`, then adjust for the number of open dashboards. Keep the proxy's trusted forwarded-header list limited to your own ingress so source IP limits remain meaningful. For Caddy or DSM, use the limits available in your chosen proxy or upstream firewall. The monitor's `WEB_MAX_CONNECTIONS` bounds concurrent connections.

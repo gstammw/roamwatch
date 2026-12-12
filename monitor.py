@@ -22,9 +22,10 @@ from zoneinfo import ZoneInfo
 
 from clients import METRIC_TTL, TELEMETRY, FritzInventory, StationMetrics, VendorLookup, canonical_mac, integer_text
 from deployments import (SIGHTING_MAX_AGE, STATION_TIMEOUT, Deployments, agent_reports, agent_version, connected_nodes,
-                         deployment_action, initialize_deployments, station_candidates, steering_block_reason)
+                         deployment_action, initialize_deployments, prune_actions, record_action, station_candidates,
+                         steering_block_reason)
 from roaming import ACK_PATTERN, KEY_PATTERN, build_statistics, log_comment
-from syslog_server import LimitedSyslogServer
+from syslog_server import BoundedRequests, LimitedSyslogServer, RELAY_SOCKET, local_relay
 from wifi import signed_signal
 
 LOG = logging.getLogger("wifi-monitor")
@@ -58,6 +59,39 @@ SERVICE = re.compile(r"^(?P<service>[\w./-]+)(?:\[\d+\])?:\s*(?P<body>.*)$")
 DASHBOARD = Path(__file__).with_name("dashboard.html")
 CONTENT_POLICY = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 METRICS = StationMetrics()
+STORAGE_LOCK = threading.Lock()
+STORAGE = {"dropped": 0, "evicted_for_space": 0, "last_pressure": None, "last_error": None}
+
+
+def record_storage(*, dropped=0, evicted=0, error=None):
+    now = time.time()
+    with STORAGE_LOCK:
+        previous = STORAGE["last_pressure"] or 0
+        STORAGE["dropped"] += dropped
+        STORAGE["evicted_for_space"] += evicted
+        STORAGE["last_pressure"] = now
+        if error:
+            STORAGE["last_error"] = error
+    if now - previous >= 60:
+        LOG.warning("SQLite storage pressure. Check the dashboard and available disk space.")
+
+
+def storage_status():
+    with STORAGE_LOCK:
+        status = dict(STORAGE)
+    try:
+        usage = os.statvfs(Path(DB).parent)
+        status["free_bytes"] = usage.f_bavail * usage.f_frsize
+        status["wal_bytes"] = Path(DB + "-wal").stat().st_size
+    except OSError:
+        pass
+    return status
+
+
+def is_storage_error(error):
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_FULL, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR
+    )
 
 
 def dashboard_policy(document):
@@ -76,7 +110,9 @@ def database():
     conn.row_factory = sqlite3.Row
     try:
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-        conn.execute(f"PRAGMA max_page_count = {MAX_DB_MIB * 1024 * 1024 // page_size}")
+        page_budget = MAX_DB_MIB * 1024 * 1024 // page_size
+        conn.execute(f"PRAGMA max_page_count = {page_budget}")
+        conn.execute("PRAGMA journal_size_limit = 16777216")
         with conn:
             yield conn
     finally:
@@ -92,7 +128,8 @@ def initialize():
                 id INTEGER PRIMARY KEY, at REAL NOT NULL, received REAL NOT NULL,
                 ap TEXT NOT NULL COLLATE NOCASE, source TEXT NOT NULL,
                 service TEXT NOT NULL, priority TEXT, message TEXT NOT NULL,
-                mac TEXT, bss TEXT, kind TEXT, auth TEXT, freq INTEGER
+                mac TEXT, bss TEXT, kind TEXT, auth TEXT, freq INTEGER,
+                ssid TEXT, bssid TEXT, ft_enabled INTEGER
             );
             CREATE INDEX IF NOT EXISTS logs_time ON logs(at);
             CREATE INDEX IF NOT EXISTS logs_received ON logs(received);
@@ -105,13 +142,20 @@ def initialize():
             );
             CREATE TABLE IF NOT EXISTS radios (
                 ap TEXT NOT NULL COLLATE NOCASE, bss TEXT NOT NULL,
-                bssid TEXT NOT NULL, ssid TEXT NOT NULL, ft_enabled INTEGER, freq INTEGER,
+                bssid TEXT NOT NULL, ssid TEXT NOT NULL, ft_enabled INTEGER, freq INTEGER, seen REAL, reported_at REAL,
                 PRIMARY KEY (ap, bss)
             );
         """)
-        for table in ("logs", "radios"):
-            if "freq" not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN freq INTEGER")
+        # Old rows retain their stored frequency and have unknown SSID/BSSID/FT.
+        for table, columns in (
+            ("logs", {"freq": "INTEGER", "ssid": "TEXT", "bssid": "TEXT", "ft_enabled": "INTEGER"}),
+            ("radios", {"freq": "INTEGER", "seen": "REAL", "reported_at": "REAL"}),
+        ):
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, kind in columns.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        conn.execute("CREATE INDEX IF NOT EXISTS logs_ssid ON logs(ssid, at) WHERE ssid IS NOT NULL")
         initialize_deployments(conn)
 
 
@@ -165,9 +209,22 @@ INSERT_LOG = f"""
 """
 INSERT_LIVE_LOG = f"""
     WITH incoming ({LOG_COLUMNS}) AS (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))
-    INSERT INTO logs ({LOG_COLUMNS}, freq)
-    SELECT incoming.*, radios.freq FROM incoming
+    INSERT INTO logs ({LOG_COLUMNS}, freq, ssid, bssid, ft_enabled)
+    SELECT incoming.*, radios.freq, radios.ssid, radios.bssid, radios.ft_enabled FROM incoming
     LEFT JOIN radios ON radios.ap = incoming.ap AND radios.bss = incoming.bss
+        AND radios.seen BETWEEN incoming.received - {METRIC_TTL} AND incoming.received
+        AND radios.reported_at <= incoming.at
+"""
+
+
+UPSERT_RADIO = """
+    INSERT INTO radios (ap, bss, bssid, ssid, ft_enabled, freq, seen, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (ap, bss) DO UPDATE SET
+        bssid=excluded.bssid, ssid=excluded.ssid, ft_enabled=excluded.ft_enabled,
+        freq=CASE WHEN radios.bssid = excluded.bssid AND radios.ssid = excluded.ssid
+                  THEN coalesce(excluded.freq, radios.freq) ELSE excluded.freq END,
+        seen=excluded.seen, reported_at=excluded.reported_at
+    WHERE radios.seen IS NULL OR excluded.seen >= radios.seen
 """
 
 
@@ -180,9 +237,58 @@ def append_logs(conn, rows, statement):
     conn.executemany(statement, rows)
 
 
+def trim_for_storage(conn):
+    """Free reusable pages within the current transaction, with bounded work."""
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    budget = MAX_DB_MIB * 1024 * 1024 // page_size
+    # Room for two maximum snapshots plus SQLite bookkeeping at normal budgets.
+    reserve = min(budget // 4, (2 * MAX_SNAPSHOT_BYTES + 1024 * 1024) // page_size)
+    used = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+    if used <= budget - reserve:
+        return 0
+    return evict_old_logs(conn)
+
+
+def evict_old_logs(conn):
+    return conn.execute("""
+        DELETE FROM logs WHERE id IN (SELECT id FROM logs ORDER BY id LIMIT 256)
+    """).rowcount
+
+
+def write_received(write, count, *, strict=False):
+    """Apply a batch atomically. Once, reclaim old log pages and retry a full database."""
+    for attempt in range(2):
+        try:
+            with database() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                evicted = trim_for_storage(conn)
+                write(conn)
+            if evicted:
+                record_storage(evicted=evicted)
+            return True
+        except sqlite3.OperationalError as error:
+            if not is_storage_error(error):
+                raise
+            if error.sqlite_errorcode == sqlite3.SQLITE_FULL and not attempt:
+                try:
+                    with database() as conn:
+                        removed = evict_old_logs(conn)
+                except sqlite3.OperationalError as cleanup_error:
+                    if not is_storage_error(cleanup_error):
+                        raise
+                else:
+                    if removed:
+                        record_storage(evicted=removed)
+                        continue
+            record_storage(dropped=count, error=error.sqlite_errorname)
+            if strict:
+                raise
+            return False
+
+
 def store_received(rows):
     logs = []
-    radios = []
+    changes = []
     agents = []
     for row in rows:
         if row is None:
@@ -222,22 +328,21 @@ def store_received(rows):
                 ft = sample.get("ft_enabled")
                 freq = sample.get("freq")
                 freq = int_or_none(freq) or integer_text(freq, 6)
-                radios.append((row[2], bss, bssid, ssid, int(ft) if ft in ("0", "1") else None,
-                               freq if freq and 0 < freq <= 100_000 else None))
+                if logs:
+                    changes.append((INSERT_LIVE_LOG, logs))
+                    logs = []
+                changes.append((UPSERT_RADIO, [(row[2], bss, bssid, ssid, int(ft) if ft in ("0", "1") else None,
+                                                freq if freq and 0 < freq <= 100_000 else None, row[1], row[0])]))
                 METRICS.accept_bss(row[2], bss, bssid, ssid, sample)
-    if logs or radios or agents:
-        with database() as conn:
-            conn.executemany("""
-                INSERT INTO radios (ap, bss, bssid, ssid, ft_enabled, freq) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (ap, bss) DO UPDATE SET
-                    bssid=excluded.bssid, ssid=excluded.ssid, ft_enabled=excluded.ft_enabled,
-                    freq=CASE WHEN radios.bssid = excluded.bssid AND radios.ssid = excluded.ssid
-                              THEN coalesce(excluded.freq, radios.freq) ELSE excluded.freq END
-                WHERE radios.bssid != excluded.bssid OR radios.ssid != excluded.ssid
-                    OR radios.ft_enabled IS NOT excluded.ft_enabled
-                    OR (excluded.freq IS NOT NULL AND radios.freq IS NOT excluded.freq)
-                """, radios)
-            append_logs(conn, logs, INSERT_LIVE_LOG)
+    if logs:
+        changes.append((INSERT_LIVE_LOG, logs))
+    if changes or agents:
+        def write(conn):
+            for statement, batch in changes:
+                if statement == INSERT_LIVE_LOG:
+                    append_logs(conn, batch, statement)
+                else:
+                    conn.executemany(statement, batch)
             conn.executemany("""
                 INSERT INTO telemetry_agents (ap, version, seen, period, hostname) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(ap) DO UPDATE SET version=excluded.version, seen=excluded.seen,
@@ -245,12 +350,13 @@ def store_received(rows):
                 WHERE excluded.seen >= telemetry_agents.seen
                 """, agents)
 
+        write_received(write, sum(row is not None for row in rows))
+
 
 class SyslogHandler(socketserver.BaseRequestHandler):
-    last_full_warning = float("-inf")
-
     def handle(self):
         pending = b""
+        source = self.client_address[0] if isinstance(self.client_address, tuple) else "observer"
         self.request.settimeout(900)
         try:
             while chunk := self.request.recv(8192):
@@ -262,19 +368,12 @@ class SyslogHandler(socketserver.BaseRequestHandler):
                     return
                 received = time.time()
                 messages = [
-                    parse_log(frame.decode("utf-8", errors="replace"), self.client_address[0], received)
+                    parse_log(frame.decode("utf-8", errors="replace"), source, received)
                     for frame in frames if 0 < len(frame) <= MAX_LOG_BYTES
                 ]
                 store_received(messages)
         except (TimeoutError, ConnectionError):
             pass
-        except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode != sqlite3.SQLITE_FULL:
-                raise
-            now = time.monotonic()
-            if now - SyslogHandler.last_full_warning >= 60:
-                SyslogHandler.last_full_warning = now
-                LOG.warning("SQLite storage limit reached. Check retention and SQLITE_MAX_MIB.")
 
 
 def int_or_none(value):
@@ -306,6 +405,7 @@ def observer_state(snapshot, received, aliases, radio_names):
                     **nodes[name], "mac": mac.lower(), "signal": signed_signal(row.get("signal")),
                     "seen_ms": int_or_none(row.get("seen_ms")),
                 })
+    clients = list({(client["mac"], client["node"]): client for client in clients}.values())
     counts = {}
     for client in clients:
         mac = client["mac"]
@@ -419,6 +519,8 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
             "SELECT received, snapshot FROM observer WHERE id=1"
         ).fetchone() if observer_enabled else None
         radios = conn.execute("SELECT bssid, ap, ssid FROM radios").fetchall()
+        historical_ssids = {row[0] for row in conn.execute("SELECT DISTINCT ssid FROM logs WHERE ssid IS NOT NULL")} \
+            if include_client_names else set()
         radio_names = {row["bssid"]: row["ap"] for row in radios}
         if include_client_names:
             known_macs = {row["mac"].lower() for row in conn.execute("SELECT DISTINCT mac FROM logs WHERE mac IS NOT NULL")}
@@ -434,7 +536,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
                                                radio_names, aliases, deployments, targets)
     if include_topology:
         return {"access_points": wireless_topology(access_points, observer)}
-    ssids = {row["ssid"] for row in radios if row["ssid"]}
+    ssids = {row["ssid"] for row in radios if row["ssid"]} | historical_ssids
     if observer:
         now = time.time()
         fresh = not observer["stale"] and now - snapshot["received"] <= deployments.freshness
@@ -448,7 +550,8 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
             client["wifi_security"] = METRICS.link(bssid, mac)
             node = client["node"]
             if fresh and not steering_block_reason(payload, node, mac, targets):
-                candidates = station_candidates(payload, snapshot["received"], node, mac, now)
+                candidates = station_candidates(payload, snapshot["received"], node, mac, now,
+                                                allowed_bssids=deployments.allowed_bssids)
                 client["roam_targets"] = sum(candidate["nr"] is not None for candidate in candidates)
     status = {
         "aps": [dict(row) for row in logs],
@@ -456,6 +559,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
         "ssids": sorted(ssids, key=lambda name: (name.casefold(), name)),
         "observer_enabled": observer_enabled,
         "observer": observer,
+        "storage": storage_status(),
     }
     if include_client_names:
         status["client_macs"] = sorted(known_macs | METRICS.client_macs())
@@ -464,32 +568,6 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
             if (hostname := fritz.lookup(mac, None, include_inactive=True).get("hostname"))
         }
     return status
-
-
-def radio_inventory(conn, aliases):
-    radios = {(row["ap"].lower(), row["bss"]): dict(row) for row in conn.execute("SELECT * FROM radios")}
-    if not aliases and all(radio["freq"] is not None for radio in radios.values()):
-        return radios
-    snapshot = conn.execute("""
-        SELECT received, json_extract(snapshot, '$.remote_info') AS remote_info FROM observer WHERE id=1
-    """).fetchone()
-    if snapshot:
-        payload = {"remote_info": json.loads(snapshot["remote_info"]), "get_clients": {}}
-        current = observer_state(payload, snapshot["received"], aliases, {})
-        frequencies = {}
-        for node in current["nodes"]:
-            ssid, bssid = node["ssid"], node["bssid"]
-            if not isinstance(ssid, str) or not ssid:
-                continue
-            bss = node["radio"].removeprefix("hostapd.")
-            if bssid and node["freq"]:
-                frequencies[bssid, bss, ssid] = node["freq"]
-            if node["ap_ip"] in aliases:
-                radios.setdefault((node["ap"].lower(), bss), node)
-        for (_, bss), radio in radios.items():
-            if radio["freq"] is None:
-                radio["freq"] = frequencies.get((radio["bssid"], bss, radio["ssid"]))
-    return radios
 
 
 def discover_deployment_aps(nodes, targets):
@@ -518,12 +596,15 @@ def deployment_overview(conn, aliases, deployments, observer_enabled):
         nodes = observer_state(payload, snapshot["received"], aliases, names)["nodes"]
     status["access_points"] = access_point_inventory(
         conn, syslog, nodes, names, aliases, deployments, {ap["ip"]: ap["name"] for ap in targets})
+    status["history"] = [dict(row) for row in conn.execute("""
+        SELECT at, ap, action, result FROM action_history ORDER BY id DESC LIMIT 20
+    """)]
     if status["enabled"]:
         status["setup_required"] = discover_deployment_aps(nodes, targets)
     return status
 
 
-def find_logs(query, events_only, aliases):
+def find_logs(query, events_only, aliases=None):
     where = []
     values = []
     if events_only:
@@ -546,39 +627,28 @@ def find_logs(query, events_only, aliases):
             values.append(float(value))
     limit = min(500, max(1, int(query.get("limit", ["250"])[0])))
     ssid = query.get("ssid", [""])[0]
+    if ssid:
+        where.extend(("ssid IS NOT NULL", "ssid = ?"))
+        values.append(ssid)
+    clause = " WHERE " + " AND ".join(where) if where else ""
     with database() as conn:
-        radios = radio_inventory(conn, aliases)
-        if ssid:
-            matches = [address for address, radio in radios.items() if radio["ssid"] == ssid]
-            if not matches:
-                return []
-            # Match the same AP and BSS used to display the SSID, before applying the limit.
-            where.append("(ap, bss) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))")
-            values.append(json.dumps(matches))
-        clause = " WHERE " + " AND ".join(where) if where else ""
         rows = conn.execute(
             f"SELECT * FROM logs{clause} ORDER BY at DESC, id DESC LIMIT ?", (*values, limit)
         ).fetchall()
-    results = []
-    for row in rows:
-        radio = radios.get((row["ap"].lower(), row["bss"]), {})
-        results.append(dict(row, ssid=radio.get("ssid"), freq=row["freq"] or radio.get("freq"),
-                            comment=log_comment(row)))
-    return results
+    return [dict(row, comment=log_comment(row)) for row in rows]
 
 
-def read_statistics(hours, aliases):
+def read_statistics(hours, aliases=None):
     if hours not in (1, 24, 168):
         raise ValueError("Choose a 1-hour, 24-hour or 7-day window.")
     with database() as conn:
-        radios = radio_inventory(conn, aliases)
         rows = conn.execute("""
-            SELECT ap, bss, mac, kind, at, auth, message FROM logs
+            SELECT ap, bss, mac, kind, at, auth, message, ssid, bssid, ft_enabled FROM logs
             WHERE at >= ? AND mac IS NOT NULL AND service = 'hostapd'
                 AND (kind = 'connected' OR message LIKE ? OR message LIKE ?)
             ORDER BY at, id
             """, (time.time() - hours * 3600, ACK_PATTERN, KEY_PATTERN)).fetchall()
-    return build_statistics(rows, radios)
+    return build_statistics(rows)
 
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -625,6 +695,8 @@ class WebHandler(BaseHTTPRequestHandler):
         if url.path == "/":
             document = DASHBOARD.read_text(encoding="utf-8")
             self.send_data(200, "text/html; charset=utf-8", document.encode(), policy=dashboard_policy(document))
+        elif url.path == "/favicon.ico":
+            self.send_data(204, "image/x-icon", b"")
         elif url.path == "/api/status":
             query = parse_qs(url.query)
             topology = query.get("view") == ["aps"]
@@ -637,6 +709,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 status = deployment_overview(conn, self.server.aliases, self.server.deployments,
                                              self.server.observer_auth is not None)
             status["fritzbox"] = self.server.fritz.status()
+            status["storage"] = storage_status()
             self.send_json(200, status)
         elif url.path == "/api/station-details":
             self.station_details(parse_qs(url.query))
@@ -665,6 +738,15 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "Not found"})
 
     def do_POST(self):
+        try:
+            self.handle_post()
+        except sqlite3.OperationalError as error:
+            if not is_storage_error(error):
+                raise
+            record_storage(error=error.sqlite_errorname)
+            self.send_json(503, {"error": "Database temporarily unavailable."})
+
+    def handle_post(self):
         self.close_connection = True
         if self.path == "/api/deployments":
             self.enqueue_deployment()
@@ -690,14 +772,15 @@ class WebHandler(BaseHTTPRequestHandler):
                 isinstance(snapshot.get(k), dict) for k in ("remote_info", "get_clients")
             ):
                 raise ValueError("Invalid snapshot format")
-        except (ValueError, UnicodeError, TimeoutError):
+        except (ValueError, UnicodeError, TimeoutError, RecursionError):
             self.send_json(400, {"error": "Invalid snapshot"})
             return
         now = time.time()
+        retained = {key: value for key, value in snapshot.items() if key not in ("station_result", "deploy_result")}
         with database() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO observer (id, received, snapshot) VALUES (1, ?, ?)",
-                (now, json.dumps(snapshot)),
+                (now, json.dumps(retained, ensure_ascii=False, separators=(",", ":"))),
             )
             job = self.server.deployments.exchange(conn, snapshot, now)
             station = self.server.deployments.exchange_station_query(conn, snapshot, now)
@@ -756,7 +839,8 @@ class WebHandler(BaseHTTPRequestHandler):
                     result["steering_block_reason"] = steering_block_reason(snapshot, node, mac, targets)
                     result["can_steer"] = result["steering_block_reason"] is None
                 if isinstance(ssid, str) and ssid and node in connected_nodes(snapshot, mac):
-                    candidates = station_candidates(snapshot, report["received"], node, mac, now, include_old=True)
+                    candidates = station_candidates(snapshot, report["received"], node, mac, now, include_old=True,
+                                                    allowed_bssids=deployments.allowed_bssids)
                     names = dict(conn.execute("SELECT bssid, ap FROM radios"))
                     nodes = observer_state(dict(snapshot, get_clients={}), report["received"], self.server.aliases, names)["nodes"]
                     radios = {radio["node"]: dict(radio, ap_width=METRICS.ap_width(radio["bssid"], radio["freq"]))
@@ -788,7 +872,7 @@ class WebHandler(BaseHTTPRequestHandler):
             mac = payload["mac"].lower()
             if not re.fullmatch(MAC, mac):
                 raise ValueError("Invalid client MAC")
-        except (ValueError, UnicodeError, TimeoutError):
+        except (ValueError, UnicodeError, TimeoutError, RecursionError):
             self.send_json(400, {"error": "Invalid station query."})
             return
         with database() as conn:
@@ -812,7 +896,7 @@ class WebHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict) or set(payload) != {"ap"}:
                 raise ValueError("Invalid deployment request")
-        except (ValueError, UnicodeError, TimeoutError):
+        except (ValueError, UnicodeError, TimeoutError, RecursionError):
             self.send_json(400, {"error": "Invalid deployment request"})
             return
         with database() as conn:
@@ -827,14 +911,69 @@ class WebHandler(BaseHTTPRequestHandler):
 
 def cleanup(stop):
     while not stop.is_set():
-        with database() as conn:
-            conn.execute("DELETE FROM logs WHERE received < ?", (time.time() - RETENTION * 86400,))
-        stop.wait(3600)
+        delay = 60
+        try:
+            now = time.time()
+            with database() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                expired = conn.execute("""
+                    DELETE FROM logs WHERE id IN (
+                        SELECT id FROM logs WHERE received < ? ORDER BY received LIMIT 5000
+                    )
+                """, (now - RETENTION * 86400,)).rowcount
+                timed_out = conn.execute("""
+                    SELECT ap FROM station_queries WHERE created < ? AND result IS NULL AND steer IS NOT NULL
+                """, (now - 300,)).fetchall()
+                for row in timed_out:
+                    record_action(conn, now, row["ap"], "Steering", "Result not received")
+                conn.execute("DELETE FROM station_queries WHERE created < ?", (now - 300,))
+                prune_actions(conn, now)
+                conn.execute("DELETE FROM observer WHERE received < ?", (now - max(3600, STALE_SECONDS),))
+                conn.execute("DELETE FROM radios WHERE seen < ?", (now - RETENTION * 86400,))
+                conn.execute("DELETE FROM telemetry_agents WHERE seen < ?", (now - RETENTION * 86400,))
+            if expired < 5000:
+                delay = 300
+        except sqlite3.Error as error:
+            record_storage(error=getattr(error, "sqlite_errorname", "cleanup"))
+            LOG.warning("SQLite cleanup deferred: %s", error)
+        stop.wait(delay)
 
 
 def expire_metrics(stop):
     while not stop.wait(METRIC_TTL):
         METRICS.expire()
+
+
+@contextmanager
+def syslog_receiver():
+    mode = os.environ.get("SYSLOG_MODE", "direct")
+    if mode == "auto":
+        mode = "relay" if int(os.environ.get("OBSERVER_SYSLOG_PORT", "0")) else "direct"
+    limit = int(os.environ.get("SYSLOG_MAX_CONNECTIONS", "128"))
+    if mode == "relay":
+        if os.environ.get("SYSLOG_ALLOWED_SOURCES", "").strip():
+            raise ValueError("For relay mode, configure OBSERVER_SYSLOG_ALLOWED_SOURCES at the observer")
+        receiver = local_relay(RELAY_SOCKET, SyslogHandler, limit)
+    elif mode == "direct":
+        receiver = LimitedSyslogServer(
+            (os.environ.get("SYSLOG_BIND", os.environ.get("MONITOR_BIND", "0.0.0.0")),
+             int(os.environ.get("SYSLOG_PORT", "5514"))),
+            SyslogHandler, allowed_sources=os.environ.get("SYSLOG_ALLOWED_SOURCES", ""),
+            max_connections=limit,
+        )
+    else:
+        raise ValueError("SYSLOG_MODE must be direct, relay, or auto")
+    with receiver as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        LOG.info("Syslog receiver started in %s mode", mode)
+        try:
+            yield server
+        finally:
+            server.shutdown()
+
+
+class WebServer(BoundedRequests, ThreadingHTTPServer):
+    pass
 
 
 def serve():
@@ -851,19 +990,14 @@ def serve():
         ipaddress.ip_address(address)
         if not isinstance(name, str) or not name.strip():
             raise ValueError("AP-Alias muss ein Name sein.")
-    syslog_port = int(os.environ.get("SYSLOG_PORT", "5514"))
     http_port = int(os.environ.get("HTTP_PORT", "8080"))
-    bind = os.environ.get("MONITOR_BIND", "0.0.0.0")
+    bind = os.environ.get("WEB_BIND", os.environ.get("MONITOR_BIND", "0.0.0.0"))
     vendors = VendorLookup()
     fritz = FritzInventory(os.environ.get("FRITZBOX_CONFIG", "/config/fritzboxes.json"),
                            max(30, int(os.environ.get("FRITZBOX_INTERVAL", "90"))))
     stop = threading.Event()
-    with LimitedSyslogServer(
-        (bind, syslog_port), SyslogHandler,
-        allowed_sources=os.environ.get("SYSLOG_ALLOWED_SOURCES", ""),
-        max_connections=int(os.environ.get("SYSLOG_MAX_CONNECTIONS", "128")),
-    ) as syslog, ThreadingHTTPServer(
-        (bind, http_port), WebHandler
+    with syslog_receiver(), WebServer(
+        (bind, http_port), WebHandler, max_connections=int(os.environ.get("WEB_MAX_CONNECTIONS", "32"))
     ) as web:
         web.credentials = f"{username}:{password}".encode()
         web.observer_auth = f"Bearer {token}".encode() if token else None
@@ -871,17 +1005,15 @@ def serve():
         web.aliases = aliases
         web.vendors = vendors
         web.fritz = fritz
-        threading.Thread(target=syslog.serve_forever, daemon=True).start()
         threading.Thread(target=cleanup, args=(stop,), daemon=True).start()
         threading.Thread(target=expire_metrics, args=(stop,), daemon=True).start()
         if fritz.routers:
             threading.Thread(target=fritz.refresh, args=(stop,), daemon=True).start()
-        LOG.info("WLAN-Monitor hört auf HTTP %s und Syslog/TCP %s", http_port, syslog_port)
+        LOG.info("Web dashboard listening on %s:%s", bind, http_port)
         try:
             web.serve_forever()
         finally:
             stop.set()
-            syslog.shutdown()
 
 
 def main():
@@ -906,12 +1038,11 @@ def main():
                 if len(line) <= MAX_LOG_BYTES and (row := parse_log(line, "import", now, args.ap, zone)):
                     rows.append(row)
                 if len(rows) >= 256:
-                    with database() as conn:
-                        append_logs(conn, rows, INSERT_LOG)
+                    write_received(lambda conn: append_logs(conn, rows, INSERT_LOG), len(rows), strict=True)
                     imported += len(rows)
                     rows.clear()
-            with database() as conn:
-                append_logs(conn, rows, INSERT_LOG)
+            if rows:
+                write_received(lambda conn: append_logs(conn, rows, INSERT_LOG), len(rows), strict=True)
             imported += len(rows)
         print(f"{imported} Logzeilen importiert")
     else:

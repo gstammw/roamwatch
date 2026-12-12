@@ -40,18 +40,19 @@ For one Ethernet cable, configure the switch port to carry the regular LAN untag
 
 Extract the source files on the NAS, including the Dockerfiles, `sources/` and `data/`. For a migration, copy your current `.env`, the contents of `config/` and, if you use the deployment feature, `deploy-ssh/`. The latter contains `id_ed25519` and `known_hosts`. For a new installation, copy `.env.example` to `.env` and generate separate values for `WEB_PASSWORD` and `OBSERVER_TOKEN` with `openssl rand -hex 24` and `openssl rand -hex 32`.
 
-Set these values in `.env`, substituting the NAS LAN address for `NAS_LAN_IP` and your reserved management address for the observer IP.
+Set these values in `.env`, using your reserved management address for the observer IP and the actual AP addresses for the allowlist.
 
 ```dotenv
-MONITOR_LAN_IP=NAS_LAN_IP
+MONITOR_WEB_LAN_IP=127.0.0.1
 MONITOR_WEB_PORT=8080
 OBSERVER_DOCKER_NETWORK=wlan-observer
 OBSERVER_IP=192.0.2.200
 OBSERVER_SYSLOG_PORT=5514
+OBSERVER_SYSLOG_ALLOWED_SOURCES=192.0.2.101,192.0.2.102
 USTEER_IPV6=0
 ```
 
-The dashboard listens on the NAS LAN address and the observer receives TCP syslog and telemetry on its management address. The observer chooses its usteer interface by that address inside its container. It forwards syslog to the monitor over the project's internal Docker bridge.
+The dashboard is published on loopback for the DSM HTTPS reverse proxy and the observer receives TCP syslog and telemetry on its management address. The observer chooses its usteer interface by that address inside its container. It forwards syslog to the monitor through the shared Unix socket.
 
 ```sh
 cd /volume1/docker/roamwatch
@@ -66,6 +67,9 @@ dc() {
 }
 
 dc config --quiet
+if ! docker buildx version >/dev/null 2>&1; then
+  export DOCKER_BUILDKIT=0
+fi
 dc build
 ```
 
@@ -99,9 +103,9 @@ dc logs --tail 40 observer
 dc exec -T observer ubus call usteer remote_info
 ```
 
-Open `http://NAS_LAN_IP:8080` and check **Live clients** and **AP telemetry**. On an OpenWrt AP run `logger -t roamwatch 'Synology syslog test'` and look for the message under **Roaming and logs → All logs**. Test the observer address from an AP in VLAN 37. Linux macvlan isolates the host's parent interface from its child, so testing from DSM itself can fail even when the APs can reach the observer. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
+Configure the [DSM HTTPS reverse proxy](https.md) and open its HTTPS URL. Check **Live clients** and **AP telemetry**. On an OpenWrt AP run `logger -t roamwatch 'Synology syslog test'` and look for the message under **Roaming and logs → All logs**. Test the observer address from an AP in VLAN 37. Linux macvlan isolates the host's parent interface from its child, so testing from DSM itself can fail even when the APs can reach the observer. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
 
-For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](upgrade-security-candidate.md) and [HTTPS](https.md).
+For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](operations.md) and [HTTPS](https.md).
 
 For a repeatable check of an already running installation, run this from the source checkout. Add the same optional Compose files and `--env-file` used to start the NAS stack.
 

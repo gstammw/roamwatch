@@ -1,4 +1,6 @@
 #!/bin/sh /etc/rc.common
+# Required Notice: Copyright (c) 2026 Gunther Stammwitz
+# License: https://polyformproject.org/licenses/noncommercial/1.0.0
 START=95
 USE_PROCD=1
 

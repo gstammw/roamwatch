@@ -1,5 +1,5 @@
-# Use with compose.synology.yaml or compose.yaml + compose.observer.yaml.
-# Load the matching image archive into this Docker daemon first.
+# Historical compatibility override for the December 2026 local image bundle.
+# Use the matching older checkout. See docs/operations.md for current builds.
 services:
   monitor:
     image: roamwatch-monitor:2026-12-11

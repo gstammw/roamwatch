@@ -3,25 +3,37 @@ services:
     build: .
     restart: unless-stopped
     init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: ${MONITOR_PIDS_LIMIT:-192}
+    mem_limit: ${MONITOR_MEMORY_LIMIT:-512m}
     environment:
+      WEB_BIND: ${MONITOR_WEB_BIND:-0.0.0.0}
+      SYSLOG_BIND: ${MONITOR_SYSLOG_BIND:-0.0.0.0}
       WEB_USER: ${WEB_USER:-admin}
       WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
       AP_TIMEZONE: ${AP_TIMEZONE:-Europe/Berlin}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       SYSLOG_MAX_ROWS: ${SYSLOG_MAX_ROWS:-250000}
       SQLITE_MAX_MIB: ${SQLITE_MAX_MIB:-512}
+      ACTION_HISTORY_DAYS: ${ACTION_HISTORY_DAYS:-7}
+      ROAM_TARGET_BSSIDS: ${ROAM_TARGET_BSSIDS:-}
+      WEB_MAX_CONNECTIONS: ${WEB_MAX_CONNECTIONS:-32}
       SYSLOG_MAX_CONNECTIONS: ${SYSLOG_MAX_CONNECTIONS:-128}
       TELEMETRY_STALE_SECONDS: ${TELEMETRY_STALE_SECONDS:-30}
       ROAM_WINDOW_SECONDS: ${ROAM_WINDOW_SECONDS:-900}
       FRITZBOX_INTERVAL: ${FRITZBOX_INTERVAL:-90}
       OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
+      SYSLOG_MODE: auto
+      OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-5514}
       OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
       OBSERVER_ACTION_MAX_AGE_SECONDS: ${OBSERVER_ACTION_MAX_AGE_SECONDS:-15}
       ROAM_CANDIDATE_MAX_AGE_SECONDS: ${ROAM_CANDIDATE_MAX_AGE_SECONDS:-30}
     ports:
-      - "${MONITOR_LAN_IP:-127.0.0.1}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
+      - "${MONITOR_WEB_LAN_IP:-${MONITOR_LAN_IP:-127.0.0.1}}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
     volumes:
       - monitor-data:/data
+      - syslog-relay:/run/roamwatch-relay
       - "${ROAMWATCH_CONFIG_DIR:-./config}:/config:ro"
     networks:
       - backend
@@ -34,6 +46,13 @@ services:
       dockerfile: Dockerfile.observer
     restart: unless-stopped
     init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    group_add: ["10001"]
+    pids_limit: ${OBSERVER_PIDS_LIMIT:-176}
+    mem_limit: ${OBSERVER_MEMORY_LIMIT:-256m}
+    volumes:
+      - syslog-relay:/run/roamwatch-relay:ro
     depends_on: [monitor]
     environment:
       OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
@@ -53,6 +72,7 @@ services:
 
 volumes:
   monitor-data:
+  syslog-relay:
 
 networks:
   backend: {}

@@ -31,6 +31,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie-backports main' \
         > /etc/apt/sources.list.d/trixie-backports.list \
     && apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         libjson-c5 libssl3t64 zlib1g openssh-client/trixie-backports \
     && rm -rf /var/lib/apt/lists/*

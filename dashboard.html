@@ -142,6 +142,7 @@ button.link,a.log-link{color:#9ac6fa} th,td{border-color:#38485e}.ft{color:#a8e7
   <a href="#telemetry" id="telemetry-link">AP telemetry</a>
 </nav>
 <p class="muted" id="source">Loading AP status…</p>
+<p id="storage-warning" class="warning" role="status" hidden></p>
 <div id="overview">
 <section aria-labelledby="live-title">
 <div class="topline"><h2 id="live-title">Live clients</h2><p class="muted"><span id="live-state"></span><span id="live-filter-count"></span></p></div>
@@ -234,9 +235,13 @@ None — no individual pairwise cipher indicated.
 <ul id="fritz-routers" hidden></ul>
 </aside>
 <div class="scroll telemetry-scroll card-table"><table role="table" aria-labelledby="deploy-title">
-<thead><tr><th scope="col">Access point</th><th scope="col">Running version</th><th scope="col" title="Most recent telemetry-agent report">Last report</th><th scope="col">Deployment status</th><th scope="col">Action</th></tr></thead>
+<thead><tr><th scope="col">Access point</th><th scope="col">Running version</th><th scope="col" title="Agent heartbeat. Live samples have their own freshness limit.">Last report</th><th scope="col">Deployment status</th><th scope="col">Action</th></tr></thead>
 <tbody id="deploy-targets" role="rowgroup"></tbody>
 </table></div>
+<details class="deploy-setup" id="action-history" hidden>
+<summary>Recent actions</summary>
+<ul id="action-history-entries"></ul>
+</details>
 <details class="deploy-setup" id="deploy-setup" hidden>
 <summary>Set up access points <span class="muted" id="deploy-setup-count"></span></summary>
 <ol>
@@ -488,7 +493,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
                 const signal = candidate.signal == null ? null : candidate.signal + ' dBm';
                 const age = candidate.age != null ? candidate.age + ' s ago' : signal ? 'Age unknown' : null;
                 const name = [candidate.ap, iface, band(candidate.freq), width, signal, age].filter(Boolean).join(' · ');
-                const option = new Option(name + (recent && !candidate.eligible ? ' · No neighbor report' : ''), candidate.node);
+                const option = new Option(name + (recent && !candidate.eligible ? ' · Target unavailable' : ''), candidate.node);
                 option.title = candidate.bssid;
                 option.disabled = !recent || !candidate.eligible;
                 group.append(option);
@@ -695,17 +700,40 @@ function showFritzStatus({configuration_error = false, routers = []} = {}) {
         }
     }
 }
+function showStorage(status = {}) {
+    const warning = field('storage-warning');
+    const {dropped = 0, evicted_for_space: evicted = 0, last_pressure: at, last_error: error} = status;
+    const lowDisk = status.free_bytes != null && status.free_bytes < 16 * 1024 * 1024;
+    warning.hidden = !at && !lowDisk;
+    const details = [];
+    if (at) details.push('SQLite storage pressure at ' + formatDate(at));
+    if (evicted) details.push(evicted.toLocaleString() + ' older logs removed for space');
+    if (dropped) details.push(dropped.toLocaleString() + ' incoming records dropped');
+    if (error) details.push('Last error ' + error);
+    if (lowDisk) details.push('Less than 16 MiB free on the database filesystem');
+    const text = details.join(' · ');
+    if (warning.textContent !== text) warning.textContent = text;
+}
 function showDeployments(status) {
     const targets = status.targets ?? [];
     const inventory = status.access_points ?? targets.map(ap => ({
         name:ap.name, ip:ap.ip, log_ap:ap.name, state:'unreported'
     }));
     if (selectedView === 'telemetry') showAPReportCount(inventory);
-    const signature = JSON.stringify(status);
+    showStorage(status.storage);
+    const signature = JSON.stringify({...status, storage: undefined});
     if (signature === deploymentSignature) return;
     const firstLoad = !deploymentSignature;
     deploymentSignature = signature;
     showFritzStatus(status.fritzbox);
+    const history = status.history ?? [];
+    field('action-history').hidden = !history.length;
+    const historyList = field('action-history-entries');
+    historyList.replaceChildren();
+    for (const entry of history) {
+        const ap = inventory.find(row => row.ip === entry.ap)?.name || entry.ap;
+        addText(historyList, 'li', [formatDate(entry.at), ap, entry.action, entry.result].join(' · '));
+    }
     field('deploy-controls').hidden = !status.enabled;
     const setup = field('deploy-setup');
     setup.hidden = !status.enabled;
@@ -921,9 +949,9 @@ function placeLiveFilters() {
     }
 }
 function multipleReports(parent, client, reports, openReports, focusedReport) {
-    const explanation = 'usteer reports the same client as connected to several radios. During roaming an earlier report can still be present. The client is counted once.';
+    const explanation = 'Several radios report this client as connected. The row shows the newest matching report. Roaming requests are unavailable until one source remains.';
     const details = addText(parent, 'details', '', 'multiple-reports');
-    const key = client.mac + '@' + client.node;
+    const key = client.mac;
     details.dataset.record = key;
     details.open = openReports.has(key);
     const summary = addText(details, 'summary', 'Multiple reports (' + reports.length + ')');
@@ -949,8 +977,21 @@ function showLiveClients() {
     clients.replaceChildren();
     const ap = field('live-ap-filter').value;
     const ssid = field('live-ssid-filter').value;
-    const matches = latestClients.filter(client => (!ap || liveApKey(client) === ap) && (!ssid || client.ssid === ssid));
-    field('live-filter-count').textContent = ap || ssid ? ' · ' + new Set(matches.map(client => client.mac)).size + ' shown' : '';
+    const reportsByMac = new Map();
+    for (const client of latestClients) {
+        if (!reportsByMac.has(client.mac)) reportsByMac.set(client.mac, []);
+        reportsByMac.get(client.mac).push(client);
+    }
+    const age = client => client.seen_ms != null && client.seen_ms >= 0 ? client.seen_ms : Infinity;
+    const onFilter = client => (!ap || liveApKey(client) === ap) && (!ssid || client.ssid === ssid);
+    const matches = [];
+    for (const reports of reportsByMac.values()) {
+        reports.sort((a, b) => age(a) - age(b) || (b.signal ?? -Infinity) - (a.signal ?? -Infinity) ||
+            nameOrder.compare(a.node, b.node));
+        const first = reports.find(onFilter);
+        if (first) matches.push(first);
+    }
+    field('live-filter-count').textContent = ap || ssid ? ' · ' + matches.length + ' shown' : '';
     if (!matches.length) empty(clients, ap || ssid ? 'No clients match these filters.' : 'usteer reports no connected clients.', 7);
     const sortValue = clientSortFields[clientSort.key];
     const ordered = matches.sort((a, b) => {
@@ -960,12 +1001,6 @@ function showLiveClients() {
         const order = typeof first === 'number' ? first - second : nameOrder.compare(first, second);
         return clientSort.direction * order;
     });
-    const reportsByMac = new Map();
-    for (const client of latestClients) {
-        if (!client.ambiguous) continue;
-        if (!reportsByMac.has(client.mac)) reportsByMac.set(client.mac, []);
-        reportsByMac.get(client.mac).push(client);
-    }
     for (const client of ordered) {
         const row = clients.insertRow();
         const clientCell = row.insertCell();
@@ -981,7 +1016,7 @@ function showLiveClients() {
         const ap = addText(heading, 'span', client.ap);
         if (client.ap_ip) ap.title = client.ap_ip;
         let roam;
-        if (client.roam_targets > 0) {
+        if (!client.ambiguous && reportsByMac.get(client.mac).length === 1 && client.roam_targets > 0) {
             roam = addText(heading, 'button', '', 'roam-shortcut');
             roam.type = 'button';
             roam.dataset.stationKey = stationKey;
@@ -996,7 +1031,7 @@ function showLiveClients() {
         const iface = client.radio?.startsWith('hostapd.') ? client.radio.slice('hostapd.'.length) : null;
         const radio = [iface, client.bssid].filter(Boolean).join(' · ');
         if (radio) addText(apCell, 'span', radio, 'secondary mono');
-        if (client.ambiguous) multipleReports(apCell, client, reportsByMac.get(client.mac), openReports, focusedReport);
+        if (reportsByMac.get(client.mac).length > 1) multipleReports(apCell, client, reportsByMac.get(client.mac), openReports, focusedReport);
         addText(row, 'td', client.ssid);
         const frequency = row.insertCell();
         addText(frequency, 'span', band(client.freq));
@@ -1035,7 +1070,7 @@ function showEvents(rows) {
         addText(row, 'td', formatDate(event.at), 'nowrap');
         addText(row, 'td', event.ap);
         const network = row.insertCell();
-        addText(network, 'span', event.ssid);
+        addText(network, 'span', event.ssid || (event.bss ? 'Unknown SSID' : ''));
         const [frequencyBand] = frequencyInfo(event.freq);
         if (frequencyBand) addText(network, 'span', '(' + frequencyBand + ')', 'secondary nowrap');
         const client = row.insertCell();
@@ -1164,6 +1199,7 @@ async function refreshStatus() {
         const path = {overview:'/api/status', logs:'/api/status?clients=0', aps:'/api/status?view=aps'};
         const status = await get(path[view]);
         if (view !== selectedView) return;
+        if (status.storage) showStorage(status.storage);
         if (view === 'aps') showTopology(status.access_points);
         else {
             showAccessPoints(status);

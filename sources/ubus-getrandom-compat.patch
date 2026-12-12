@@ -1,6 +1,12 @@
 --- a/ubusd_id.c
 +++ b/ubusd_id.c
-@@ -14,6 +14,7 @@
+@@ -1,3 +1,5 @@
+ /*
++ * Modified by the RoamWatch project on 2026-12-12.
++ *
+  * Copyright (C) 2011 Felix Fietkau <nbd@openwrt.org>
+  *
+@@ -14,6 +16,7 @@
 +#include <errno.h>
  #include <stdio.h>
  #include <stdlib.h>
@@ -8,7 +14,7 @@
  #include <fcntl.h>
  #ifdef __linux__
  #include <sys/random.h>
-@@ -39,7 +40,12 @@ static ssize_t read_random(void *buf, size_t len)
+@@ -39,7 +42,12 @@ static ssize_t read_random(void *buf, size_t len)
  	 * GRND_INSECURE returns bytes without blocking on the CRNG, so
  	 * ubusd does not stall boot on boards whose pool seeds late.
  	 */

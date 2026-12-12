@@ -2,9 +2,14 @@ services:
   monitor:
     environment:
       OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
+      SYSLOG_MODE: auto
+      OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-0}
       OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
       OBSERVER_ACTION_MAX_AGE_SECONDS: ${OBSERVER_ACTION_MAX_AGE_SECONDS:-15}
       ROAM_CANDIDATE_MAX_AGE_SECONDS: ${ROAM_CANDIDATE_MAX_AGE_SECONDS:-30}
+
+    volumes:
+      - syslog-relay:/run/roamwatch-relay
 
   observer:
     build:
@@ -12,6 +17,13 @@ services:
       dockerfile: Dockerfile.observer
     restart: unless-stopped
     init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    group_add: ["10001"]
+    pids_limit: ${OBSERVER_PIDS_LIMIT:-176}
+    mem_limit: ${OBSERVER_MEMORY_LIMIT:-256m}
+    volumes:
+      - syslog-relay:/run/roamwatch-relay:ro
     depends_on: [monitor]
     environment:
       OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
@@ -27,6 +39,9 @@ services:
       observer_net:
         interface_name: ${OBSERVER_INTERFACE:-management}
         ipv4_address: ${OBSERVER_IP:-${OBSERVER_VLAN37_IP:-}}
+
+volumes:
+  syslog-relay:
 
 networks:
   observer_net:

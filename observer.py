@@ -1,5 +1,6 @@
 """Run usteer without radios and export its remote view to the monitor."""
 import fcntl
+import ipaddress
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-from syslog_server import LimitedSyslogServer
+from syslog_server import LimitedSyslogServer, RELAY_SOCKET
 from telemetry_worker import TelemetryWorker
 
 LOG = logging.getLogger("usteer-observer")
@@ -25,13 +26,17 @@ class SyslogRelayHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(900)
         try:
-            with socket.create_connection(("monitor", 5514), timeout=10) as monitor:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
+                monitor.settimeout(10)
+                monitor.connect(RELAY_SOCKET)
                 while chunk := self.request.recv(8192):
                     monitor.sendall(chunk)
         except (TimeoutError, ConnectionResetError):
             pass
         except OSError as error:
-            LOG.warning("Syslog-Weiterleitung an monitor:5514 fehlgeschlagen: %s", error)
+            if time.monotonic() - self.server.last_warning >= 60:
+                self.server.last_warning = time.monotonic()
+                LOG.warning("Could not forward syslog to the monitor: %s", error)
 
 
 @contextmanager
@@ -41,15 +46,16 @@ def management_syslog():
         yield
         return
     address = os.environ.get("OBSERVER_IP", "")
-    if not address:
-        raise ValueError("OBSERVER_SYSLOG_PORT erfordert eine feste OBSERVER_IP")
+    if not address or ipaddress.IPv4Address(address).is_unspecified:
+        raise ValueError("The syslog relay requires a specific OBSERVER_IP")
     with LimitedSyslogServer(
         (address, port), SyslogRelayHandler,
         allowed_sources=os.environ.get("OBSERVER_SYSLOG_ALLOWED_SOURCES", ""),
         max_connections=int(os.environ.get("SYSLOG_MAX_CONNECTIONS", "128")),
     ) as server:
+        server.last_warning = float("-inf")
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        LOG.info("Syslog/TCP auf %s:%s wird an monitor:5514 weitergeleitet", address, port)
+        LOG.info("Relaying syslog from %s:%s to the monitor socket", address, port)
         try:
             yield
         finally:

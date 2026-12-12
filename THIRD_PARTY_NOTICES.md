@@ -10,3 +10,5 @@ The source archives and their SHA-256 checksums are in [sources](sources). The D
 | OpenSSH client | [Debian Trixie Backports package and source](https://packages.debian.org/trixie-backports/openssh-client) · Package copyright in `/usr/share/doc/openssh-client/copyright` in the observer image |
 
 The local ubus compatibility patch and usteer station-age patch follow the upstream terms of their affected files. An optional local MAC-vendor index can be generated from the IEEE Registration Authority data. [Vendor guide](data/README.md)
+
+The two patched upstream files include the modification date. The exact upstream source tarballs, patches and instructions in the observer Dockerfile accompany the release source. When redistributing the resulting images, make the corresponding sources available with the binaries under their applicable terms. The separately deployed AP agent carries the RoamWatch Required Notice and license URL in its source headers.
