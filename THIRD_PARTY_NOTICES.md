@@ -7,7 +7,8 @@ The source archives and their SHA-256 checksums are in [sources](sources). The D
 | libubox `7dd12784` | [OpenWrt libubox](https://github.com/openwrt/libubox/tree/7dd12784) · [Copyright](licenses/libubox-copyright.txt) |
 | ubus `24864e78` | [OpenWrt ubus](https://github.com/openwrt/ubus/tree/24864e78) · [Copyright](licenses/ubus-copyright.txt) · [LGPL-2.1 text](licenses/LGPL-2.1.txt) |
 | usteer `1d6524c6` | [OpenWrt usteer](https://github.com/openwrt/usteer/tree/1d6524c6) · [GPL-2.0 text](licenses/GPL-2.0.txt) |
-| OpenSSH client | [Debian Trixie Backports package and source](https://packages.debian.org/trixie-backports/openssh-client) · Package copyright in `/usr/share/doc/openssh-client/copyright` in the observer image |
+| OpenSSH client | [Alpine package and source](https://pkgs.alpinelinux.org/package/v3.25/main/x86_64/openssh-client-default) · [OpenSSH licence](licenses/openssh-LICENCE.txt), included in the observer image |
+| Python | [Alpine package and source](https://pkgs.alpinelinux.org/package/v3.25/main/x86_64/python3) · [Python licence](licenses/python-LICENSE.txt), included in both images |
 
 The local ubus compatibility patch and usteer station-age patch follow the upstream terms of their affected files. An optional local MAC-vendor index can be generated from the IEEE Registration Authority data. [Vendor guide](data/README.md)
 

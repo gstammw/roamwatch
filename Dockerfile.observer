@@ -1,20 +1,18 @@
-FROM debian:trixie-slim AS build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake libjson-c-dev libpcap-dev patch zstd
+FROM alpine:3.25 AS build
+RUN apk add --no-cache build-base cmake json-c-dev libpcap-dev linux-headers patch zstd
 COPY sources/ /sources/
 WORKDIR /src
-RUN set -eux; \
-    sha256sum --check /sources/SHA256SUMS; \
+RUN set -euxo pipefail; \
+    sha256sum -c /sources/SHA256SUMS; \
     extract() { \
       mkdir "$1"; \
-      tar --zstd -xf "/sources/$2" -C "$1" --strip-components=1; \
+      zstd -dc "/sources/$2" | tar -xf - -C "$1" --strip-components=1; \
     }; \
     build_library() { \
       cmake -S "$1" -B "$1/build" -DCMAKE_INSTALL_PREFIX=/usr/local \
         -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF; \
       cmake --build "$1/build" --parallel 2; \
       cmake --install "$1/build"; \
-      ldconfig; \
     }; \
     extract libubox libubox-2026.06.19~7dd12784.tar.zst; \
     build_library libubox; \
@@ -26,20 +24,16 @@ RUN set -eux; \
     cmake -S usteer -B usteer/build; \
     cmake --build usteer/build --target usteerd --parallel 2; \
     install -m 0755 usteer/build/usteerd /usr/local/sbin/usteerd
-FROM python:3.12-slim-trixie
+FROM alpine:3.25
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie-backports main' \
-        > /etc/apt/sources.list.d/trixie-backports.list \
-    && apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends \
-        libjson-c5 libssl3t64 zlib1g openssh-client/trixie-backports \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk upgrade --no-cache \
+    && apk --no-network --repositories-file /dev/null del musl-utils \
+    && apk add --no-cache json-c openssh-client-default python3
 COPY --from=build /usr/local/lib/*.so* /usr/local/lib/
 COPY --from=build /usr/local/bin/ubus /usr/local/bin/
 COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /usr/local/sbin/
 COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
-RUN ldconfig && chmod 644 /usr/share/doc/roamwatch/*
+RUN chmod 644 /usr/share/doc/roamwatch/*
 WORKDIR /app
 COPY observer.py telemetry_worker.py syslog_server.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init ./
 CMD ["python", "/app/observer.py"]
