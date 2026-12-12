@@ -74,7 +74,12 @@ jobs:
 
           report = json.loads(Path('grype-results.json').read_text())
           image_id = Path('image-id.txt').read_text().strip()
-          if report['source']['target']['imageID'] != image_id or not isinstance(report['matches'], list):
+          # A containerd-backed image store can use the manifest digest
+          # as Docker's image ID. Grype reports the config digest separately.
+          target = report['source']['target']
+          digests = {target['imageID'], target.get('manifestDigest')}
+          digests.update(ref.rsplit('@', 1)[-1] for ref in target.get('repoDigests', []))
+          if image_id not in digests or not isinstance(report['matches'], list):
               raise SystemExit('Scan does not describe the built image')
           counts = Counter(match['vulnerability']['severity'].lower() for match in report['matches'])
           print('Severity counts:', dict(sorted(counts.items())))
