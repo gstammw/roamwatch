@@ -12,6 +12,8 @@ sh scripts/test-synology-isolated.sh
 
 The test builds both images and uses temporary containers and a private bridge. On DSM installations without the Buildx plugin, it selects the classic Docker builder. It checks `ubus`, the observer snapshot, monitor authentication and TCP syslog through the relay. The test publishes zero host ports, uses fresh temporary data and requires zero changes to AP settings. The Docker host needs internet access to build the images. The test removes its containers and network when it exits. Use the cutover checks below to verify actual AP traffic over the management VLAN when migrating to DSM.
 
+Docker may report `PIDs limit discarded` if the DSM kernel lacks an available PID cgroup controller. The smoke checks can pass on this host. Per-container process limits require a Docker host with the PID controller available.
+
 ## Connect to the AP management VLAN
 
 If the NAS has a spare Ethernet port, configure its switch port as an access port for the management VLAN. For VLAN 37, set PVID 37 and carry VLAN 37 untagged on that port. Disable VLAN tagging on that NAS interface in DSM. Keep the NAS's regular LAN connection and default gateway on its existing port. The management port only needs an active link for macvlan. If DSM requires an address, assign a separate free management IP to the NAS port.
