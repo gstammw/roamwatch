@@ -211,10 +211,12 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Fetch this release workflow revision and the public RC tag
+        run: |
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA" "refs/tags/v0.2.0-rc.2:refs/tags/v0.2.0-rc.2"
+          git checkout --detach "$GITHUB_SHA"
       - name: Verify and attach the already scanned images
         shell: bash
         env:
