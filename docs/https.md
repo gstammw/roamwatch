@@ -13,7 +13,7 @@ Attach the existing proxy to a trusted Docker network, for example `roamwatch-pr
 For a proxy-only dashboard, omit `compose.lan.yaml` so the monitor has no separate LAN address. If the observer receives syslog, add `-f compose.proxy-private.yaml` as the last port-mapping override. This removes the monitor's host port mappings. For example, a project with an observer but without AP actions uses:
 
 ```sh
-docker compose -p openwrt-wifi-monitor -f compose.yaml -f compose.observer.yaml \
+docker compose -f compose.yaml -f compose.observer.yaml \
   -f compose.proxy-network.yaml -f compose.proxy-private.yaml up -d
 ```
 

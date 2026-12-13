@@ -62,9 +62,9 @@ chmod 600 .env
 
 dc() {
   if docker compose version >/dev/null 2>&1; then
-    docker compose -p openwrt-wifi-monitor -f compose.synology.yaml "$@"
+    docker compose -p "${COMPOSE_PROJECT_NAME:-roamwatch}" -f compose.synology.yaml "$@"
   else
-    docker-compose -p openwrt-wifi-monitor -f compose.synology.yaml "$@"
+    docker-compose -p "${COMPOSE_PROJECT_NAME:-roamwatch}" -f compose.synology.yaml "$@"
   fi
 }
 
@@ -75,16 +75,16 @@ fi
 dc build
 ```
 
-In the DSM GUI, you can instead use **Container Manager → Project → Create**. Select the project directory, upload `compose.synology.yaml` and use `openwrt-wifi-monitor` as the project name. Keep `.env` in the project directory. Create the macvlan network from the shell beforehand. [Synology Container Manager projects](https://kb.synology.com/en-global/DSM/help/ContainerManager/docker_project).
+In the DSM GUI, you can instead use **Container Manager → Project → Create**. Select the project directory, upload `compose.synology.yaml` and use `roamwatch` as the project name for a new installation. When updating a project from the shell, export `COMPOSE_PROJECT_NAME` with its existing name before running the commands above. [Keep the original project and data volume](operations.md#upgrade-and-rollback). Keep `.env` in the project directory. Create the macvlan network from the shell beforehand. [Synology Container Manager projects](https://kb.synology.com/en-global/DSM/help/ContainerManager/docker_project).
 
 ## Cutover and checks
 
-For a migration using the same observer IP, stop the old observer before starting the Synology project. Leave the APs configured with that IP and port. If you want the previous logs, stop the old monitor as well and restore its data volume before starting the new monitor. The project uses the volume name `openwrt-wifi-monitor_monitor-data` with the project name above.
+For a migration using the same observer IP, stop the old observer before starting the Synology project. Leave the APs configured with that IP and port. If you want the previous logs, stop the old monitor as well and restore its data volume before starting the new monitor. For a new project named `roamwatch`, the default volume is `roamwatch_monitor-data`.
 
-On the old host, after stopping both services, create an archive of the volume. Transfer the archive privately to the project directory on the NAS.
+On the old host, after stopping both services, create an archive of the volume. Substitute the volume mounted at `/data` in the old monitor. Transfer the archive privately to the project directory on the NAS.
 
 ```sh
-docker run --rm -v openwrt-wifi-monitor_monitor-data:/data:ro alpine \
+docker run --rm -v roamwatch_monitor-data:/data:ro alpine \
   tar -C /data -czf - . > roamwatch-data.tar.gz
 ```
 
@@ -92,7 +92,7 @@ On the NAS, restore into the new, empty volume.
 
 ```sh
 dc create monitor
-docker run --rm -i -v openwrt-wifi-monitor_monitor-data:/data alpine \
+docker run --rm -i -v roamwatch_monitor-data:/data alpine \
   tar -C /data -xzf - < roamwatch-data.tar.gz
 ```
 
@@ -109,7 +109,7 @@ Configure the [DSM HTTPS reverse proxy](https.md) and open its HTTPS URL. Check 
 
 For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](operations.md) and [HTTPS](https.md).
 
-For a repeatable check of an already running installation, run this from the source checkout. Add the same optional Compose files and `--env-file` used to start the NAS stack.
+For a repeatable check of an already running installation, run this from the source checkout. Add the same optional Compose files and `--env-file` used to start the NAS stack. If the project has a name other than `roamwatch`, export `COMPOSE_PROJECT_NAME` with that name before running the check.
 
 ```sh
 sh scripts/check-synology.sh

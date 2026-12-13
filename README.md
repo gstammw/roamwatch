@@ -181,7 +181,7 @@ docker compose exec -T monitor python /app/monitor.py import-logread \
   --ap AP-Living-Room --timezone Europe/Berlin < access-point.log
 ```
 
-For an existing installation, bring your `.env`, `config/`, `deploy-ssh/`, Compose file selection, and data volume to the upgrade. Compose uses the project name `openwrt-wifi-monitor` for compatibility with existing volumes.
+New installations use the Compose project name `roamwatch`. For an upgrade, keep your current project name, `.env`, `config/`, `deploy-ssh/`, Compose file selection and data volume. [Preserve the existing project and volume](docs/operations.md#upgrade-and-rollback).
 
 The monitor accepts both legacy and current AP-agent reports. Direct association lists and the runtime-policy view require the updated AP agent. Update the monitor before deploying the agent. If you use restricted SSH deployment, re-enroll each AP to approve the new agent hash before deployment. The runtime-policy report is read-only and sends allowlisted settings on its first sample and at intervals of about a minute. Per-AP data availability depends on the installed OpenWrt and usteer versions.
 

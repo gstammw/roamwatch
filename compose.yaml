@@ -1,4 +1,4 @@
-name: openwrt-wifi-monitor
+name: roamwatch
 services:
   monitor:
     build: .

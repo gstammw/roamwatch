@@ -884,7 +884,7 @@ def read_statistics(hours, aliases=None):
 
 
 class WebHandler(BaseHTTPRequestHandler):
-    server_version = "OpenWrt-WiFi-Monitor"
+    server_version = "RoamWatch"
 
     def setup(self):
         self.request.settimeout(10)

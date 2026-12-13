@@ -4,12 +4,14 @@
 
 Keep the existing Compose project name, SQLite volume, private environment file, configuration and deployment SSH directory. Do not copy the repository's example environment file over local settings. Use a source checkout at the exact candidate revision. Run `docker compose ... config --quiet` with the usual profile flags to validate the effective configuration without displaying credentials.
 
-Before upgrading, keep the old Compose files and local image tags. Stop the observer and monitor for a consistent volume copy. Run the backup command on the Docker host with the correct volume name and a private output directory. Container Manager installations can use the same commands via SSH.
+New installs default to the project name `roamwatch`. When upgrading an existing stack named `openwrt-wifi-monitor`, keep passing `-p openwrt-wifi-monitor` to Compose, or set `COMPOSE_PROJECT_NAME=openwrt-wifi-monitor` in the local `.env` when you run Compose without `-p`. In Synology Container Manager, keep the existing project name. Compose uses the project name to select containers, networks and default volume names. Starting with a different name creates a separate project. If you choose to rename an existing project, use the backup and restore procedure below and stop the old stack before starting the new one.
+
+Before upgrading, keep the old Compose files and local image tags. Stop the observer and monitor for a consistent volume copy. Run the backup command on the Docker host with the volume mounted at `/data` in your monitor container and a private output directory. The default volume for the `roamwatch` project is shown below. Container Manager installations can use the same commands via SSH.
 
 ```sh
 umask 077
 docker run --rm --network none \
-  -v openwrt-wifi-monitor_monitor-data:/data:ro \
+  -v roamwatch_monitor-data:/data:ro \
   alpine tar -C /data -czf - . > roamwatch-volume.tar.gz
 sha256sum roamwatch-volume.tar.gz > roamwatch-volume.tar.gz.sha256
 ```

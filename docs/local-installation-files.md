@@ -16,7 +16,7 @@ Put these settings and your Compose variables in the local instance `.env`. Copy
 Use the same environment file for Compose and AP enrollment. The `config --quiet` check validates the Compose model without printing resolved secrets.
 
 ```sh
-docker compose --env-file /srv/roamwatch-instance/.env -p openwrt-wifi-monitor \
+docker compose --env-file /srv/roamwatch-instance/.env -p roamwatch \
   -f compose.synology.yaml -f compose.deploy.yaml config --quiet
 python3 prepare-ap-telemetry-deploy.py --env-file /srv/roamwatch-instance/.env --site main
 ```

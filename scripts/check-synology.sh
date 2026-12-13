@@ -8,7 +8,7 @@ if docker compose version >/dev/null 2>&1; then
 else
     compose() { docker-compose "$@"; }
 fi
-dc() { compose -p openwrt-wifi-monitor -f compose.synology.yaml "$@"; }
+dc() { compose -p "${COMPOSE_PROJECT_NAME:-roamwatch}" -f compose.synology.yaml "$@"; }
 
 check_monitor() {
     dc "$@" exec -T monitor python - <<'PY'
