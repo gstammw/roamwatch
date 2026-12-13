@@ -13,12 +13,23 @@ on:
       staging_public_key:
         description: Base64-encoded OpenPGP public encryption key for staged image archives
         type: string
+      publish_approved_images:
+        description: Attach the approved RC2 archives from the recorded staging run
+        type: boolean
+        default: false
+      monitor_archive_key:
+        description: File-specific decryption key for the approved monitor archive
+        type: string
+      observer_archive_key:
+        description: File-specific decryption key for the approved observer archive
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   source:
+    if: inputs.publish_approved_images != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -190,3 +201,51 @@ jobs:
                   summary.write('\n')
           raise SystemExit(int(bool(blocking_rows)))
           PY
+
+  publish-approved-images:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_approved_images &&
+        github.ref == 'refs/heads/release/rc2-image-staging' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and attach the already scanned images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITOR_ARCHIVE_KEY: ${{ inputs.monitor_archive_key }}
+          OBSERVER_ARCHIVE_KEY: ${{ inputs.observer_archive_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          approval=docs/releases/v0.2.0-rc.2-images.json
+          tag=$(jq -er .tag "$approval")
+          run=$(jq -er .staging_run "$approval")
+          source=$(git rev-parse "$tag^{commit}")
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export GNUPGHOME="$work/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          [[ "$MONITOR_ARCHIVE_KEY" =~ ^[0-9]+:[0-9A-Fa-f]+$ ]]
+          [[ "$OBSERVER_ARCHIVE_KEY" =~ ^[0-9]+:[0-9A-Fa-f]+$ ]]
+          printf '::add-mask::%s\n' "$MONITOR_ARCHIVE_KEY" "$OBSERVER_ARCHIVE_KEY"
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -p 'staged-*' -p 'grype-*' -D "$work"
+          for service in monitor observer; do
+            archive=$(jq -er --arg service "$service" '.images[$service].archive' "$approval")
+            test "$archive" = "roamwatch-$service-${tag#v}-linux-amd64.tar.gz"
+            key_var="${service^^}_ARCHIVE_KEY"
+            printf '%s\n' "${!key_var}" | gpg --batch --override-session-key-fd 0 --decrypt \
+              --output "$work/$archive" "$work/staged-$service/$archive.gpg"
+          done
+          python3 scripts/check-approved-images.py "$approval" "$work" "$source"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq 'if .isDraft or (.isPrerelease | not) then error("Expected the public RC prerelease") else .isPrerelease end'
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" \
+            "$work"/roamwatch-*-linux-amd64.tar.gz "$work/SHA256SUMS-linux-amd64.txt" \
+            docs/releases/v0.2.0-rc.2-image-risk.md

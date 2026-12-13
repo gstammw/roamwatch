@@ -1,0 +1,124 @@
+{
+  "tag": "v0.2.0-rc.2",
+  "source_commit": "803c0c374e8583696b769a964dfdae583fa68f49",
+  "staging_run": 49121705598,
+  "owner": "Gunther Stammwitz <gstammw@gmx.net>",
+  "approved_on": "2026-12-13",
+  "expires_at": "2027-01-12T00:00:00+01:00",
+  "images": {
+    "monitor": {
+      "archive": "roamwatch-monitor-0.2.0-rc.2-linux-amd64.tar.gz",
+      "archive_sha256": "5e0c77fb0800b6ccd19709428de9defb3a20b48928acbce4bd4ac07c61747a2f",
+      "config_digest": "sha256:de7fec128f07d5553c1021fd313d8e92af36c44f526c516ef98a761c6b205c56",
+      "blockers": [
+        [
+          "CVE-2026-38753",
+          "busybox",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38753",
+          "busybox-binsh",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38753",
+          "ssl_client",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "busybox",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "busybox-binsh",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "ssl_client",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ]
+      ],
+      "image_digest": "sha256:e9c9accdeacae221c4b11af056bd647acd1cf38f5fd9f3827deabcad361a4025",
+      "scan_sha256": "4cbf32fa9962eeb23bdf82308f0b400d42950eaca6eb5e7de8e3aa3bcb88cb8d"
+    },
+    "observer": {
+      "archive": "roamwatch-observer-0.2.0-rc.2-linux-amd64.tar.gz",
+      "archive_sha256": "a980b1f84b0b29d8a5fe3f0eb8402b839075bd47c7b7f9a94002e55185e33aeb",
+      "config_digest": "sha256:08319d7a45962b3139809a339f4749cce758c285aede12b15f46920df2890ad3",
+      "blockers": [
+        [
+          "CVE-2026-38753",
+          "busybox",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38753",
+          "busybox-binsh",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38753",
+          "ssl_client",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "busybox",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "busybox-binsh",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ],
+        [
+          "CVE-2026-38755",
+          "ssl_client",
+          "1.38.0-r9",
+          "high",
+          "apk",
+          "nvd:cpe"
+        ]
+      ],
+      "image_digest": "sha256:adc1ac96dc9dd6cca05532d90717ce603ec98e7c72b8ef7d7e6f4f168fe44b26",
+      "scan_sha256": "b97cad98c1b964ec80f7c4f7d73b7cc304c297b00e67ee1449d9b37f2994877d"
+    }
+  }
+}
