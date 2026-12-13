@@ -1124,16 +1124,25 @@ function showEvents(rows) {
 }
 function showPolicy(parent, policy) {
     const details = addText(parent, 'details', '', 'deploy-setup');
-    const summary = addText(details, 'summary', policy ? 'usteer runtime · ' + (
-        !policy.fresh ? 'Stale' : policy.kick_settings === 'non_enforcing' ? 'Signal and load kick settings disabled' :
-            policy.kick_settings === 'deviation' ? 'Signal or load kick settings differ' : 'Kick settings unknown'
-    ) : 'usteer runtime · No report');
+    const summary = addText(details, 'summary', 'usteer · Runtime configuration');
     if (!policy) {
+        addText(summary, 'span', ' · No runtime report yet', 'muted');
         addText(details, 'p', 'Runtime fields are available from the current AP telemetry agent when usteer provides them.', 'muted');
         return;
     }
     summary.title = formatDate(policy.received);
     const config = policy.config;
+    if (policy.fresh) {
+        const thresholds = [config.min_snr, config.roam_scan_snr, config.roam_trigger_snr];
+        const signal = thresholds.some(value => typeof value === 'number' && value !== 0) ? 'Signal kicks enabled' :
+            thresholds.every(value => value === 0) ? 'Signal kicks off' : 'Signal kick settings unknown';
+        const load = config.load_kick_enabled === true ? 'Load kick switch on' :
+            config.load_kick_enabled === false ? 'Load kicks off' : 'Load kick setting unknown';
+        addText(summary, 'span', ' · ' + signal + ' · ' + load, 'muted').title =
+            'Reported usteer configuration. Kick events are shown separately in Statistics.';
+    } else {
+        addText(summary, 'span', ' · Runtime report stale', 'muted');
+    }
     const entries = [
         ['Last received', formatDate(policy.received)],
         ['Package', policy.package],
@@ -1147,13 +1156,13 @@ function showPolicy(parent, policy) {
         ['Reported event log types', config.event_log_types?.length ? config.event_log_types.join(', ') :
             config.event_log_types ? 'Empty' : null],
     ];
-    if (policy.expected) {
+    if (policy.expected && policy.fresh) {
         const {site, different, missing} = policy.expected;
         const comparison = [
-            different.length ? 'Different settings · ' + different.join(', ') : null,
+            different.length ? 'Differs from site policy · ' + different.join(', ') : null,
             missing.length ? 'Settings not reported · ' + missing.join(', ') : null,
         ].filter(Boolean).join(' · ');
-        entries.push(['Site policy · ' + site, comparison || 'Matches reported settings']);
+        entries.push(['Site policy · ' + site, comparison || 'Matches site policy']);
     }
     const fields = addText(details, 'dl', '', 'station-fields');
     for (const [label, value] of entries) {
