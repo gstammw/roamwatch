@@ -6,6 +6,13 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Optional existing source tag or commit to build
+        type: string
+      staging_public_key:
+        description: Base64-encoded OpenPGP public encryption key for staged image archives
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +26,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - run: python3 scripts/check-source.py --history HEAD
       - run: python3 -m unittest discover -s tests
       - run: sh tests/check-docker-context.sh
@@ -31,6 +39,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - run: sh tests/check-compose-relay.sh
 
   images:
@@ -50,12 +59,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - name: Build and record the runtime image
         run: |
           docker build --pull --file "$DOCKERFILE" --tag "$IMAGE" .
           docker image inspect --format '{{.Id}}' "$IMAGE" > image-id.txt
           sh scripts/check-runtime-packages.sh "$IMAGE" "$SERVICE" > package-versions.txt
-          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+          git rev-parse HEAD > source-commit.txt
         env:
           DOCKERFILE: ${{ matrix.dockerfile }}
           IMAGE: roamwatch-${{ matrix.service }}:check
@@ -75,6 +85,51 @@ jobs:
             image-id.txt
             package-versions.txt
             source-commit.txt
+          if-no-files-found: error
+      - name: Seal the scanned image for maintainer review
+        if: github.event_name == 'workflow_dispatch' && inputs.staging_public_key != ''
+        shell: bash
+        env:
+          IMAGE: roamwatch-${{ matrix.service }}:check
+          SERVICE: ${{ matrix.service }}
+          STAGING_KEY: ${{ inputs.staging_public_key }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export GNUPGHOME="$work/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s' "$STAGING_KEY" | base64 --decode | gpg --batch --import
+          recipient=$(gpg --batch --with-colons --list-keys | awk -F: '$1=="pub"{n++} $1=="fpr" && !key{key=$10} END {if(n!=1 || !key) exit 1; print key}')
+          commit=$(cat source-commit.txt)
+          label="sha-${commit:0:12}"
+          if [[ "$SOURCE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            label=${SOURCE_REF#v}
+          fi
+          name="roamwatch-$SERVICE:$label"
+          archive="roamwatch-$SERVICE-$label-linux-amd64.tar.gz"
+          docker image tag "$IMAGE" "$name"
+          digest=$(docker image inspect --format '{{.Id}}' "$name")
+          test "$digest" = "$(cat image-id.txt)"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$name")" = linux/amd64
+          docker image save "$name" | gzip -n > "$work/$archive"
+          mkdir -p "$RUNNER_TEMP/roamwatch-staged"
+          (
+            cd "$work"
+            sha256sum "$archive"
+          ) > "$RUNNER_TEMP/roamwatch-staged/SHA256SUMS"
+          printf 'Image: %s\nImage ID: %s\nSource: %s\nPlatform: linux/amd64\n' "$name" "$digest" "$commit" \
+            > "$RUNNER_TEMP/roamwatch-staged/image.txt"
+          gpg --batch --trust-model always --recipient "$recipient" --output "$RUNNER_TEMP/roamwatch-staged/$archive.gpg" \
+            --encrypt "$work/$archive"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.staging_public_key != ''
+        with:
+          name: staged-${{ matrix.service }}
+          path: ${{ runner.temp }}/roamwatch-staged/
+          retention-days: 7
           if-no-files-found: error
       - name: Enforce image severity threshold
         run: |
