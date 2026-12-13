@@ -64,7 +64,9 @@ bss_config() {
             else if (enabled["11ax"] && !disabled["11ax"]) generation = "HE"
             else if (enabled["11ac"] && !disabled["11ac"]) generation = "VHT"
             else if (enabled["11n"] && !disabled["11n"]) generation = "HT"
-            print (ft == "" ? "-" : ft), generation
+            print (ft == "" ? "-" : ft), generation, (domain == "" ? "-" : domain),
+                (ft_iface == "" ? "-" : ft_iface), (pmf == "" ? "-" : pmf),
+                (ft_akms == "" ? "-" : ft_akms)
         }
         FNR == 1 && NR > 1 {
             if (found) { emit(); printed = 1; exit }
@@ -74,7 +76,17 @@ bss_config() {
         $1 == "interface" || $1 == "bss" { current = $2; if (current == iface) found = 1 }
         $1 ~ /^ieee80211(be|ax|ac|n)$/ { enabled[substr($1, 8)] = ($2 == 1) }
         current == iface && $1 ~ /^disable_11(be|ax|ac|n)$/ { disabled[substr($1, 9)] = ($2 == 1) }
-        current == iface && $1 == "wpa_key_mgmt" { ft = ($2 ~ /(^|[[:space:]])FT-/) ? 1 : 0 }
+        current == iface && $1 == "wpa_key_mgmt" {
+            ft = ($2 ~ /(^|[[:space:]])FT-/) ? 1 : 0
+            n = split($2, keys, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                if (keys[i] ~ /^FT-[A-Z0-9-]+$/)
+                    ft_akms = ft_akms (ft_akms == "" ? "" : ",") keys[i]
+            }
+        }
+        current == iface && $1 == "mobility_domain" && $2 ~ /^[0-9a-fA-F]+$/ && length($2) == 4 { domain = $2 }
+        current == iface && $1 == "ft_iface" && $2 ~ /^[a-zA-Z0-9_.-]+$/ && length($2) <= 32 { ft_iface = $2 }
+        current == iface && $1 == "ieee80211w" && $2 ~ /^[012]$/ { pmf = $2 }
         END { if (!printed) emit() }
     ' /var/run/hostapd*.conf 2>/dev/null
 }
@@ -106,16 +118,17 @@ station_links() {
                 else if (flags ~ /\[HE\]/) generation = "HE"
                 else if (flags ~ /\[VHT\]/) generation = "VHT"
                 else if (flags ~ /\[HT\]/) generation = "HT"
-                printf "%s{\"kind\":\"station_link\",\"bssid\":\"%s\",\"mac\":\"%s\",\"generation\":\"%s\",\"wpa\":\"%s\",\"akm\":\"%s\",\"cipher\":\"%s\"}\n",
-                    prefix, bssid, mac, generation, wpa, akm, cipher
+                printf "%s{\"kind\":\"station_link\",\"bssid\":\"%s\",\"mac\":\"%s\",\"generation\":\"%s\",\"wpa\":\"%s\",\"akm\":\"%s\",\"cipher\":\"%s\",\"connected_seconds\":%s}\n",
+                    prefix, bssid, mac, generation, wpa, akm, cipher, (seconds == "" ? "null" : seconds)
             }
             length($0) == 17 && split($0, octets, ":") == 6 && $0 ~ /^[0-9a-fA-F:]+$/ {
                 emit()
                 mac = tolower($0)
-                flags = wpa = akm = cipher = ""
+                flags = wpa = akm = cipher = seconds = ""
             }
             /^flags=/ { flags = substr($0, 7) }
             /^wpa=[12]$/ { wpa = substr($0, 5) }
+            /^connected_time=[0-9]+$/ { seconds = substr($0, 16) + 0 }
             /^AKMSuiteSelector=/ { akm = selector(substr($0, index($0, "=") + 1)) }
             /^dot11RSNAStatsSelectedPairwiseCipher=/ { cipher = selector(substr($0, index($0, "=") + 1)) }
             END { emit() }')
@@ -125,7 +138,7 @@ station_links() {
         fi
     fi
     # Builds without the station MIB expose association flags through ubus.
-    clients=$(ubus call "hostapd.$1" get_clients 2>/dev/null) || return
+    clients=$5
     json_load "$clients" && json_select clients || return
     json_get_keys macs
     for key in $macs; do
@@ -147,14 +160,165 @@ station_links() {
     done
 }
 
+report_associations() (
+    # Emit one complete list, including a successful empty list. A failed
+    # query or oversized inventory must not override observer state.
+    json_load "$1" && json_select clients || return
+    json_get_keys keys
+    members=
+    count=0
+    for key in $keys; do
+        json_select "$key" || continue
+        json_get_vars assoc authorized
+        json_select ..
+        [ "$assoc" = 1 ] && [ "$authorized" = 1 ] || continue
+        mac=${key//_/:}
+        case "$mac" in *[!0-9a-fA-F:]*) continue ;; esac
+        [ "${#mac}" -eq 17 ] || continue
+        count=$((count + 1))
+        [ "$count" -le 512 ] || return
+        members="${members:+$members,}\"$mac\""
+    done
+    printf '%s{"kind":"associations","version":1,"bssid":"%s","members":[%s]}\n' "$2" "$3" "$members"
+)
+
+report_policy() (
+    # Keep the ubus input separate. Only explicitly named settings are sent.
+    config=$(ubus call usteer get_config 2>/dev/null) || return
+    json_set_namespace RW_IN_
+    json_load "$config" || return
+    json_set_namespace RW_OUT_
+    json_init
+    json_add_string kind usteer_policy
+    json_add_int version 1
+    json_add_int period 60
+    json_add_string ap_ip "$2"
+    if command -v apk >/dev/null 2>&1; then
+        package=$(apk list --installed usteer 2>/dev/null | awk '$1 ~ /^usteer-/ {print $1; exit}')
+    elif command -v opkg >/dev/null 2>&1; then
+        package=$(opkg list-installed usteer 2>/dev/null | awk '$1 == "usteer" && $2 == "-" {print $1 "-" $3; exit}')
+    fi
+    [ -z "$package" ] || json_add_string package "$package"
+    json_add_object config
+    for field in syslog local_mode ipv6 probe_steering assoc_steering load_kick_enabled debug_level \
+            remote_update_interval remote_node_timeout local_sta_update max_neighbor_reports signal_diff_threshold \
+            roam_scan_snr roam_trigger_snr roam_kick_delay roam_trigger_interval band_steering_interval \
+            band_steering_min_snr band_steering_threshold max_retry_band link_measurement_interval \
+            measurement_report_timeout steer_reject_timeout min_snr min_connect_snr load_balancing_threshold; do
+        json_set_namespace RW_IN_
+        json_get_type type "$field" || continue
+        json_get_var value "$field" || continue
+        json_set_namespace RW_OUT_
+        case "$type" in
+            boolean) json_add_boolean "$field" "$value" ;;
+            int) json_add_int "$field" "$value" ;;
+        esac
+    done
+    for field in interfaces ssid_list event_log_types; do
+        json_set_namespace RW_IN_
+        json_get_type type "$field" && [ "$type" = array ] && json_select "$field" || continue
+        json_get_keys keys
+        count=0
+        for key in $keys; do count=$((count + 1)); done
+        if [ "$count" -gt 64 ]; then
+            json_select ..
+            continue
+        fi
+        json_set_namespace RW_OUT_
+        json_add_array "$field"
+        for key in $keys; do
+            json_set_namespace RW_IN_
+            json_get_type type "$key" && [ "$type" = string ] && json_get_var value "$key" || continue
+            json_set_namespace RW_OUT_
+            [ "${#value}" -le 64 ] && json_add_string "" "$value"
+        done
+        json_set_namespace RW_IN_
+        json_select ..
+        json_set_namespace RW_OUT_
+        json_close_array
+    done
+    json_set_namespace RW_IN_
+    devices=
+    if json_select interfaces; then
+        json_get_keys keys
+        for key in $keys; do
+            json_get_var value "$key"
+            case "$value" in ''|*[!a-zA-Z0-9_.-]*) continue ;; esac
+            devices="$devices $value"
+        done
+        json_select ..
+    fi
+    json_set_namespace RW_OUT_
+    json_close_object
+    json_add_object devices
+    count=0
+    for device in $devices; do
+        count=$((count + 1))
+        [ "$count" -le 16 ] || break
+        status=$(ubus call network.device status "{\"name\":\"$device\"}" 2>/dev/null) || continue
+        json_set_namespace RW_IN_
+        json_load "$status" || continue
+        json_get_vars up present
+        json_set_namespace RW_OUT_
+        json_add_object "$device"
+        case "$up" in 0|1) json_add_boolean up "$up" ;; esac
+        case "$present" in 0|1) json_add_boolean present "$present" ;; esac
+        json_close_object
+    done
+    json_set_namespace RW_OUT_
+    json_close_object
+
+    for method in local_info remote_hosts; do
+        response=$(ubus call usteer "$method" 2>/dev/null) || continue
+        json_set_namespace RW_IN_
+        json_load "$response" || continue
+        json_get_keys keys
+        count=0
+        for key in $keys; do count=$((count + 1)); done
+        [ "$count" -le 128 ] || continue
+        json_set_namespace RW_OUT_
+        if [ "$method" = local_info ]; then
+            json_add_array managed_bssids
+        else
+            json_add_array peers
+        fi
+        for key in $keys; do
+            json_set_namespace RW_IN_
+            if [ "$method" = local_info ]; then
+                json_select "$key" || continue
+                json_get_var value bssid
+                json_select ..
+            else
+                # usteer keys this object by IP. jshn replaces IP punctuation
+                # in keys with underscores. A native IPv4 address has three.
+                case "$key" in
+                    *[a-fA-F]*|*__*|*_*_*_*_*) value=${key//_/:} ;;
+                    *) value=${key//_/.} ;;
+                esac
+            fi
+            json_set_namespace RW_OUT_
+            [ -n "$value" ] && [ "${#value}" -le 64 ] && json_add_string "" "$value"
+        done
+        json_set_namespace RW_OUT_
+        json_close_array
+    done
+    printf '%s%s\n' "$1" "$(json_dump)"
+)
+
+last_policy=0
 sample() {
     stamp=$(date '+%b %d %H:%M:%S')
-    if [ -n "$agent_version" ]; then
+    if [ "$mode" = stations ]; then
         address=$(ip -4 route get "$target" 2>/dev/null | awk '
             { for (i = 1; i < NF; i++) if ($i == "src" && $(i+1) ~ /^[0-9.]+$/) { print $(i+1); exit } }')
-        if [ -n "$address" ]; then
+        if [ -n "$address" ] && [ -n "$agent_version" ]; then
             printf '<30>%s %s wifi-monitor-telemetry: {"kind":"agent","ip":"%s","version":"%s","period":"%s"}\n' \
                 "$stamp" "$ap" "$address" "$agent_version" "$interval"
+        fi
+        now=$(date +%s)
+        if [ "$now" -lt "$last_policy" ] || [ "$((now - last_policy))" -ge 60 ]; then
+            report_policy "<30>$stamp $ap wifi-monitor-telemetry: " "$address"
+            last_policy=$now
         fi
     fi
     for object in $(ubus list 'hostapd.*'); do
@@ -181,6 +345,7 @@ sample() {
             json_add_string freq "$freq"
             json_add_string channel "$channel"
             json_add_string phy "$phy"
+            [ -z "$address" ] || json_add_string ap_ip "$address"
             if [ "$state" = ENABLED ] || [ -z "$state" ]; then
                 width=$(ap_width "$iface" "$freq" "$channel" "$op_class")
                 [ -z "$width" ] || json_add_string ap_width "$width"
@@ -192,15 +357,22 @@ sample() {
             fi
         fi
         [ "$ft_enabled" = "-" ] || json_add_string ft_enabled "$ft_enabled"
+        [ "${3:--}" = "-" ] || json_add_string mobility_domain "$3"
+        [ "${4:--}" = "-" ] || json_add_string ft_iface "$4"
+        [ "${5:--}" = "-" ] || json_add_string pmf "$5"
+        [ "${6:--}" = "-" ] || json_add_string ft_akms "$6"
         prefix="<30>$stamp $ap wifi-monitor-telemetry: "
         printf '%s%s\n' "$prefix" "$(json_dump)"
 
         [ "$mode" = stations ] || continue
         [ "$state" = ENABLED ] || [ -z "$state" ] || continue
+        station_clients=$(ubus call "$object" get_clients 2>/dev/null) || station_clients=
         stations=$(iw dev "$iface" station dump 2>/dev/null | LC_ALL=C awk -v prefix="$prefix" -v bssid="$bssid" '
             function emit() {
                 if (mac ~ /^[0-9a-fA-F:]+$/ && length(mac) == 17)
-                    printf "%s{\"kind\":\"station\",\"bssid\":\"%s\",\"mac\":\"%s\",\"tx_rate\":%s,\"rx_rate\":%s,\"tx_bytes\":%s,\"rx_bytes\":%s,\"tx_width\":%s,\"rx_width\":%s}\n", prefix, bssid, mac, tx_rate, rx_rate, tx_bytes, rx_bytes, tx_width, rx_width
+                    printf "%s{\"kind\":\"station\",\"bssid\":\"%s\",\"mac\":\"%s\",\"tx_rate\":%s,\"rx_rate\":%s,\"tx_bytes\":%s,\"rx_bytes\":%s,\"tx_width\":%s,\"rx_width\":%s,\"signal\":%s,\"tx_retries\":%s,\"tx_failed\":%s,\"tx_packets\":%s}\n",
+                        prefix, bssid, mac, tx_rate, rx_rate, tx_bytes, rx_bytes, tx_width, rx_width,
+                        signal, tx_retries, tx_failed, tx_packets
             }
             function width(    i, x, mcs, reserved_width) {
                 for (i = 5; i <= NF; i++) {
@@ -221,16 +393,22 @@ sample() {
                 emit()
                 mac = $2
                 tx_rate = rx_rate = tx_bytes = rx_bytes = tx_width = rx_width = "null"
+                signal = tx_retries = tx_failed = tx_packets = "null"
             }
             $1 == "tx" && $2 == "bytes:" && $3 ~ /^[0-9]+$/ { tx_bytes = $3 }
             $1 == "rx" && $2 == "bytes:" && $3 ~ /^[0-9]+$/ { rx_bytes = $3 }
+            $1 == "signal:" && $2 ~ /^-[0-9]+$/ { signal = $2 }
+            $1 == "tx" && $2 == "retries:" && $3 ~ /^[0-9]+$/ { tx_retries = $3 }
+            $1 == "tx" && $2 == "failed:" && $3 ~ /^[0-9]+$/ { tx_failed = $3 }
+            $1 == "tx" && $2 == "packets:" && $3 ~ /^[0-9]+$/ { tx_packets = $3 }
             $1 == "tx" && $2 == "bitrate:" && $3 ~ /^[0-9]+([.][0-9]+)?$/ { tx_rate = $3; tx_width = width() }
             $1 == "rx" && $2 == "bitrate:" && $3 ~ /^[0-9]+([.][0-9]+)?$/ { rx_rate = $3; rx_width = width() }
             END { emit() }')
         if [ -n "$stations" ]; then
             printf '%s\n' "$stations"
-            station_links "$iface" "$prefix" "$bssid" "$generation"
         fi
+        station_links "$iface" "$prefix" "$bssid" "$generation" "$station_clients"
+        [ -z "$station_clients" ] || report_associations "$station_clients" "$prefix" "$bssid"
     done
 }
 

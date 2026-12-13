@@ -96,6 +96,13 @@ def connected_nodes(snapshot, mac):
             if isinstance(row, dict) and row.get("connected") == 1]
 
 
+def target_association_observed(snapshot, goal, mac):
+    target = goal["target"]
+    remote = snapshot["remote_info"].get(target)
+    return (connected_nodes(snapshot, mac) == [target] and isinstance(remote, dict)
+            and canonical_mac(remote.get("bssid")) == goal["target_bssid"])
+
+
 def allowed_steering_targets(value):
     targets = set()
     for entry in value.split(","):
@@ -328,6 +335,16 @@ class Deployments:
                 if completed and completed["steer"]:
                     record_action(conn, now, completed["ap"], "Steering",
                                   "Request sent" if result.get("sent") is True else "Failed")
+        for row in conn.execute("""
+            SELECT id, ap, mac, steer, result FROM station_queries
+            WHERE created >= ? AND steer IS NOT NULL AND result IS NOT NULL
+            """, (now - STATION_TIMEOUT,)).fetchall():
+            saved = json.loads(row["result"])
+            if (saved.get("sent") is True and not saved.get("roamed")
+                    and target_association_observed(snapshot, json.loads(row["steer"]), row["mac"])):
+                saved["roamed"] = True
+                conn.execute("UPDATE station_queries SET result = ? WHERE id = ?", (json.dumps(saved), row["id"]))
+                record_action(conn, now, row["ap"], "Steering", "Target association observed")
         if snapshot.get("deploy_status") != "ready" or snapshot.get("station_idle") is not True:
             return None
         targets, _ = self.read_targets()

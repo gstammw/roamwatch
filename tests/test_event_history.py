@@ -59,6 +59,58 @@ class EventHistoryTests(unittest.TestCase):
         self.assertEqual(stats["ssids"][0]["switches"], 1)
         self.assertEqual(stats["issues"][0]["non_ft"], 1)
 
+    def test_ft_share_requires_switch_and_akm_from_same_association(self):
+        first = "02:00:00:00:00:01"
+        second = "02:00:00:00:00:02"
+        third = "02:00:00:00:00:03"
+        monitor.store_received([self.sample("Demo", first), self.event()])
+        self.now += 10
+        monitor.store_received([self.sample("Demo", second), self.event()])
+        self.now += 10
+        evidence = {"kind": "station_link", "bssid": second, "mac": "02:00:00:00:00:05", "generation": "HE",
+                    "wpa": "2", "akm": "00-0f-ac-9", "connected_seconds": 10}
+        monitor.store_received([
+            self.parse("wifi-monitor-telemetry: " + json.dumps(evidence)),
+            self.sample("Demo", third), self.event(),
+        ])
+        stats, = monitor.read_statistics(1)["ssids"]
+        self.assertEqual((stats["ft"], stats["switches"], stats["classified"]), (3, 2, 2))
+        self.assertEqual((stats["ft_sae"], stats["ft_psk"], stats["ft_akm_unknown"]), (1, 0, 1))
+
+    def test_steering_reply_does_not_increase_switches(self):
+        monitor.store_received([
+            self.parse("hostapd: phy0-ap1: BSS-TM-RESP 02:00:00:00:00:05 status_code=0"),
+            self.parse("hostapd: phy0-ap1: BSS-TM-RESP 02:00:00:00:00:05 status_code=7"),
+            self.parse("usteer: signal_kick 02:00:00:00:00:05"),
+        ])
+        stats = monitor.read_statistics(1)
+        self.assertEqual(stats["ssids"], [])
+        self.assertEqual(stats["steering_observations"], {"manual_requests_sent": 0, "manual_targets_observed": 0,
+                         "accepted_replies": 1, "rejected_replies": 1, "usteer_signal_or_load_kicks": 1})
+
+    def test_requested_target_is_recorded_once_after_observed_association(self):
+        source = "192.0.2.10#hostapd.phy0-ap1"
+        target = "192.0.2.11#hostapd.phy0-ap1"
+        bssid = "02:00:00:00:00:04"
+        mac = "02:00:00:00:00:05"
+        goal = json.dumps({"target": target, "target_bssid": bssid})
+        snapshot = {"remote_info": {target: {"bssid": bssid}}, "get_clients": {mac: {source: {"connected": 1}}},
+                    "station_result": {"id": "request", "sent": True}}
+        worker = monitor.Deployments(True, 15)
+        with monitor.database() as conn:
+            conn.execute("""
+                INSERT INTO station_queries (id, ap, iface, mac, created, steer, claimed)
+                VALUES ('request', '192.0.2.10', 'phy0-ap1', ?, ?, ?, 1)
+                """, (mac, self.now, goal))
+            worker.exchange_station_query(conn, snapshot, self.now)
+            snapshot["get_clients"][mac] = {target: {"connected": 1}}
+            worker.exchange_station_query(conn, snapshot, self.now + 1)
+            worker.exchange_station_query(conn, snapshot, self.now + 2)
+        stats = monitor.read_statistics(1)
+        self.assertEqual(stats["steering_observations"]["manual_requests_sent"], 1)
+        self.assertEqual(stats["steering_observations"]["manual_targets_observed"], 1)
+        self.assertEqual(stats["steering_observations"]["accepted_replies"], 0)
+
     def test_log_budget_recovers_and_preserves_control_data(self):
         with patch.object(monitor, "MAX_DB_MIB", 1), patch.object(monitor, "STORAGE", {
             "dropped": 0, "evicted_for_space": 0, "last_pressure": None, "last_error": None,

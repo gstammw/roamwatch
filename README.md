@@ -137,10 +137,11 @@ Open **AP telemetry** and select **Deploy telemetry** or **Deploy to all APs**. 
 
 ## Read roaming and client data
 
-- **Live clients** shows one row per MAC. It picks the newest matching report, then stronger signal, then radio name for ties. The AP and SSID filters also search the other reports. Smaller screens use client cards with AP and SSID filters and sorting above them. If several radios report the same MAC as connected, **Multiple reports** lists each report with its radio, signal, and age when available.
+- **Live clients** shows one row per MAC. A recent hostapd association list takes precedence for the BSS it covers, including IoT and guest BSSs outside the usteer SSID allowlist. The observer remains the fallback for BSSs without a recent agent report and supplies target sightings. The AP and SSID filters also search other reports, which remain available under **Multiple reports**. A station can still be associated when its last signal reading is unavailable.
 - **Roaming and logs** filters by AP, SSID, MAC, and time. An `auth_alg=ft` connection event is evidence of a logged FT transition. A negotiated FT-capable AKM in **Station details** describes the current association's security. Events retain the most recent matching BSS report available when they arrived. Older and imported events can have an unknown SSID.
 - **⇄ → Request roam** recommends a target from eligible same-SSID radios using 802.11v. Targets are based on recent sightings by the APs. Older and missing sightings are shown in the dialog. The client decides whether to move.
-- **Access points** shows known radios, channels, and reported AP channel widths. **Statistics** summarizes observed BSS changes, FT events, and diagnostic logs.
+- **Access points** shows radios, channel widths, usteer participation and selected fields from the generated hostapd configuration. Expand **usteer runtime** to see effective settings, version, transport interfaces and the peers reported by that AP. An excluded BSS can still serve clients. An unknown or stale status reflects the available observations.
+- **Statistics** separates logged FT connections from observed BSS switches. The FT share uses switches with a reported authentication type as its denominator. FT-SAE and FT-PSK require a matching AKM sample from the same AP, BSSID, client and association start time. The remaining FT switches show an unknown AKM. Observed BTM responses, manual requests sent, and usteer kick events use separate totals with independent logging coverage.
 - **AP telemetry** shows the last agent report and its reporting status in the deployment table, including APs that have yet to be enrolled. Select an AP name to open its filtered logs.
 - For client identity, copy `config/fritzboxes.example.json` to `config/fritzboxes.json` and configure the router URL, TR-064 user, and password file. Make the relevant files readable by UID 10001. Optional per-router SSID scopes keep lookups associated with their network.
 - **AP telemetry → FRITZ!Box TR-064** shows the result of the last check and the last successful refresh for each configured router. For an access denial, check the router's TR-064 credentials and user permissions. For a timeout or unreachable router, check connectivity from the monitor and whether TR-064 is enabled. Restart the monitor after editing `fritzboxes.json`.
@@ -179,6 +180,10 @@ docker compose exec -T monitor python /app/monitor.py import-logread \
 ```
 
 For an existing installation, bring your `.env`, `config/`, `deploy-ssh/`, Compose file selection, and data volume to the upgrade. Compose uses the project name `openwrt-wifi-monitor` for compatibility with existing volumes.
+
+The monitor accepts both legacy and current AP-agent reports. Direct association lists and the runtime-policy view require the updated AP agent. Update the monitor before deploying the agent. If you use restricted SSH deployment, re-enroll each AP to approve the new agent hash before deployment. The runtime-policy report is read-only and sends allowlisted settings on its first sample and at intervals of about a minute. Per-AP data availability depends on the installed OpenWrt and usteer versions.
+
+To compare reported settings with a site's intended policy, optionally add `expected_usteer` to that site's entry in `config/sites.json`. Use the field names and types reported under **usteer runtime**, for example `"expected_usteer": {"assoc_steering": false, "load_kick_enabled": false}`. AP names in the site inventory are matched to enrolled names or reported hostnames. Configure transport interface expectations only for sites with a uniform setup.
 
 ## Credits and sources
 

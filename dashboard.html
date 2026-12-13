@@ -219,8 +219,13 @@ None — no individual pairwise cipher indicated.
     <thead><tr><th scope="col">Client</th><th scope="col">Non-FT switches on FT SSIDs</th><th scope="col">Authentication response not acknowledged</th><th scope="col">Key installation errors</th></tr></thead><tbody id="stats-issues"></tbody>
   </table></div></div>
   <div class="stats-group"><h3 id="stats-ssids-title">By SSID</h3><div class="scroll"><table aria-labelledby="stats-ssids-title">
-    <thead><tr><th scope="col">SSID</th><th scope="col">Connections</th><th scope="col">FT connections</th><th scope="col">BSS switches</th><th scope="col">Non-FT switches</th></tr></thead><tbody id="stats-ssids"></tbody>
+    <thead><tr><th scope="col">SSID</th><th scope="col">Connections</th><th scope="col">BSS switches</th><th scope="col">FT share</th><th scope="col">FT-SAE</th><th scope="col">FT-PSK</th><th scope="col">Other FT</th><th scope="col">FT, AKM unknown</th><th scope="col">Non-FT</th><th scope="col">Auth unknown</th></tr></thead><tbody id="stats-ssids"></tbody>
   </table></div></div>
+  <div class="stats-group">
+    <h3>Observed steering events</h3>
+    <p class="muted">Requests, replies, and kick events are separate counts from retained action history and syslog. Coverage depends on AP logging.</p>
+    <ul id="stats-steering"></ul>
+  </div>
 </section>
 <section id="telemetry" aria-labelledby="deploy-title" hidden>
 <div class="topline"><h2 id="deploy-title">AP telemetry</h2><p class="muted" id="deploy-worker" role="status">Loading AP telemetry…</p></div>
@@ -408,13 +413,14 @@ function band(freq, reportedChannel) {
     const channel = reportedChannel ?? derivedChannel;
     return (name ? name + ' / ' : '') + freq + ' MHz' + (Number.isInteger(channel) ? ' (' + channel + ')' : '');
 }
-function signalMeter(parent, dbm) {
-    if (dbm === null) { addText(parent, 'span', '—'); return; }
+function signalMeter(parent, dbm, estimatedSnr) {
+    if (dbm == null) { addText(parent, 'span', '—'); return; }
     const strengths = [[-60, 'strong', 'Strong'], [-67, 'medium', 'Medium'], [-73, 'fair', 'Fair'],
         [-80, 'weak', 'Weak'], [-Infinity, 'critical', 'Very weak']];
     const [, level, label] = strengths.find(([threshold]) => dbm >= threshold);
     const meter = addText(parent, 'div', '', 'meter');
-    meter.title = label + ' · ' + dbm + ' dBm';
+    meter.title = label + ' · ' + dbm + ' dBm' + (estimatedSnr == null ? '' :
+        ' · Estimated SNR ' + estimatedSnr + ' dB');
     const track = addText(meter, 'span', '', 'track');
     track.setAttribute('aria-hidden', 'true');
     addText(track, 'span', '', level);
@@ -460,7 +466,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
     const refresh = field('roam-refresh');
     const feedback = field('roam-state');
     const candidateState = field('roam-candidates');
-    const station = {mac:client.mac, node:client.node};
+    const station = {mac:client.mac, node:client.observer_node ?? ''};
     const infoUrl = '/api/station-details?' + new URLSearchParams(station);
     let info, btm, reading = true, sending = false, refreshing = false;
     const showIdentity = identity => {
@@ -477,6 +483,10 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
     };
     const showCandidates = result => {
         info = result;
+        if (client.ambiguous) {
+            info.can_steer = false;
+            info.steering_block_reason = 'More than one AP reports an association for this client.';
+        }
         const candidates = info.candidates ?? [];
         const selected = select.value;
         select.replaceChildren(new Option('Select a target', ''));
@@ -508,7 +518,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
             'No client sightings on other radios for this SSID within the last ' + maxAge + ' seconds.';
         if (!info.can_steer && info.steering_block_reason) candidateState.textContent += ' ' + info.steering_block_reason;
         else if (btm === false) candidateState.textContent += ' This client has not advertised 802.11v BSS transition support.';
-        if (info.identity) showIdentity(info.identity);
+        if (info.identity) showIdentity({...client, ...info.identity});
         updateActions();
     };
     function wait() {
@@ -595,10 +605,15 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
         const akm = client.wifi_security?.akm;
         const ftAkm = value => value ?
             (value.startsWith('FT-') ? 'FT key management (' + value + ')' : 'No FT AKM reported (' + value + ')') : null;
-        if (!info.can_query) {
-            if (!roamOnly) stationField('802.11r negotiated AKM', ftAkm(akm));
-            state.textContent = roamOnly ? 'Roaming requests require an enrolled source AP.' :
-                'Configure AP telemetry deployment to read live station security details.';
+        if (!station.node || !info.can_query) {
+            if (!roamOnly) {
+                stationField('Wi-Fi generation', client.wifi_security?.generation);
+                stationField('Key management (AKM)', akm);
+                stationField('Pairwise cipher', client.wifi_security?.cipher);
+                stationField('802.11r negotiated AKM', ftAkm(akm));
+            }
+            state.textContent = station.node ? 'Configure AP telemetry deployment for an on-demand query.' :
+                'Station information comes from the AP agent. Roaming targets require a current usteer association.';
             return;
         }
         if (roamOnly && (!info.can_steer || !info.candidates.some(candidate => candidate.eligible))) {
@@ -905,30 +920,27 @@ function showAccessPoints(status) {
     showFilterChoices(field('ssid-select'), 'All SSIDs', status.ssids.map(ssid => [ssid, ssid]));
 }
 function showStatus(status) {
-    const observer = status.observer;
+    const live = status.live;
     const clients = field('clients');
     const state = field('live-state');
     latestClients = null;
     field('live-filter-count').textContent = '';
-    state.className = observer?.stale ? 'warning' : 'muted';
-    if (!status.observer_enabled) {
+    state.className = live?.has_data ? 'muted' : 'warning';
+    if (!live?.has_data) {
         clients.replaceChildren();
-        state.textContent = 'usteer observer is disabled';
-        empty(clients, 'See Roaming and logs for Wi-Fi events.', 7);
-        return;
-    }
-    if (!observer || observer.stale) {
-        clients.replaceChildren();
-        state.textContent = observer ? 'Stale · Last snapshot ' + formatDate(observer.received) + ' · Limit ' + observer.stale_after_seconds + ' s' :
-            'Waiting for the usteer observer';
+        state.textContent = 'Waiting for AP telemetry or a current usteer snapshot';
         empty(clients, 'No current client associations.', 7);
         return;
     }
-    state.textContent = observer.unique_clients + (observer.unique_clients === 1 ? ' live client' : ' live clients') +
-        ' · Snapshot ' + formatDate(observer.received) + ' · Stale after ' + observer.stale_after_seconds + ' s';
-    state.title = 'Unique connected client MACs in the latest usteer snapshot. Reports from multiple APs count once.';
-    latestClients = observer.clients;
-    const radios = observer.nodes ?? latestClients;
+    state.textContent = [
+        live.unique_clients + (live.unique_clients === 1 ? ' live client' : ' live clients'),
+        live.direct_bsses ? 'AP reports expire after ' + live.agent_stale_seconds + ' s' : null,
+        live.observer_received ? 'usteer snapshot ' + formatDate(live.observer_received) +
+            ' · Stale after ' + live.observer_stale_seconds + ' s' : null,
+    ].filter(Boolean).join(' · ');
+    state.title = 'Connected MACs count once. Direct hostapd reports take precedence for the BSSs they cover.';
+    latestClients = live.clients;
+    const radios = live.nodes;
     const apChoices = [...new Map(radios.map(radio => [liveApKey(radio), radio.ap]))];
     apChoices.sort((a, b) => nameOrder.compare(a[1], b[1]));
     const ssids = [...new Set(radios.map(radio => radio.ssid).filter(Boolean))];
@@ -965,7 +977,7 @@ function placeLiveFilters() {
     }
 }
 function multipleReports(parent, client, reports, openReports, focusedReport) {
-    const explanation = 'Several radios report this client as connected. The row shows the newest matching report. Roaming requests are unavailable until one source remains.';
+    const explanation = 'Several radios report this client as connected. Direct hostapd reports take precedence. Roaming requests are unavailable until one source remains.';
     const details = addText(parent, 'details', '', 'multiple-reports');
     const key = client.mac;
     details.dataset.record = key;
@@ -974,6 +986,7 @@ function multipleReports(parent, client, reports, openReports, focusedReport) {
     const labels = reports.map(report => {
         const age = report.seen_ms >= 0 && report.seen_ms != null ? Math.floor(report.seen_ms / 1000) + ' s at snapshot' : null;
         return [report.ap, report.radio?.replace(/^hostapd\./, ''), report.ssid, report.bssid,
+            report.source === 'hostapd' ? 'Hostapd' : 'usteer',
             report.signal == null ? null : report.signal + ' dBm', age].filter(Boolean).join(' · ');
     });
     summary.title = [explanation, ...labels].join('\n');
@@ -1002,13 +1015,15 @@ function showLiveClients() {
     const onFilter = client => (!ap || liveApKey(client) === ap) && (!ssid || client.ssid === ssid);
     const matches = [];
     for (const reports of reportsByMac.values()) {
-        reports.sort((a, b) => age(a) - age(b) || (b.signal ?? -Infinity) - (a.signal ?? -Infinity) ||
+        reports.sort((a, b) => Number(b.source === 'hostapd') - Number(a.source === 'hostapd') ||
+            (a.source === 'hostapd' && b.source === 'hostapd' ? b.observed_at - a.observed_at : age(a) - age(b)) ||
+            (b.signal ?? -Infinity) - (a.signal ?? -Infinity) ||
             nameOrder.compare(a.node, b.node));
         const first = reports.find(onFilter);
         if (first) matches.push(first);
     }
     field('live-filter-count').textContent = ap || ssid ? ' · ' + matches.length + ' shown' : '';
-    if (!matches.length) empty(clients, ap || ssid ? 'No clients match these filters.' : 'usteer reports no connected clients.', 7);
+    if (!matches.length) empty(clients, ap || ssid ? 'No clients match these filters.' : 'The available sources report no connected clients.', 7);
     const sortValue = clientSortFields[clientSort.key];
     const ordered = matches.sort((a, b) => {
         const first = sortValue(a), second = sortValue(b);
@@ -1031,6 +1046,8 @@ function showLiveClients() {
         const heading = addText(apCell, 'div', '', 'ap-heading');
         const ap = addText(heading, 'span', client.ap);
         if (client.ap_ip) ap.title = client.ap_ip;
+        heading.title = (client.source === 'hostapd' ? 'Hostapd association' : 'usteer association') +
+            ' · ' + formatDate(client.observed_at);
         let roam;
         if (!client.ambiguous && reportsByMac.get(client.mac).length === 1 && client.roam_targets > 0) {
             roam = addText(heading, 'button', '', 'roam-shortcut');
@@ -1067,7 +1084,7 @@ function showLiveClients() {
         addText(rate, 'span', ratePair(rates.tx_rate, rates.rx_rate));
         addText(rate, 'span', 'Throughput', 'secondary');
         addText(rate, 'span', ratePair(rates.down, rates.up));
-        signalMeter(row.insertCell(), client.signal);
+        signalMeter(row.insertCell(), client.signal, client.estimated_snr);
         labelCardCells(row, [null, 'Access point', 'SSID', 'Band / frequency', 'Wi-Fi / security', 'Rates ↓ / ↑ Mbit/s', 'Signal']);
     }
     restoreLinkFocus(clients, focused);
@@ -1105,6 +1122,46 @@ function showEvents(rows) {
     }
     restoreLinkFocus(table, focused);
 }
+function showPolicy(parent, policy) {
+    const details = addText(parent, 'details', '', 'deploy-setup');
+    const summary = addText(details, 'summary', policy ? 'usteer runtime · ' + (
+        !policy.fresh ? 'Stale' : policy.kick_settings === 'non_enforcing' ? 'Signal and load kick settings disabled' :
+            policy.kick_settings === 'deviation' ? 'Signal or load kick settings differ' : 'Kick settings unknown'
+    ) : 'usteer runtime · No report');
+    if (!policy) {
+        addText(details, 'p', 'Runtime fields are available from the current AP telemetry agent when usteer provides them.', 'muted');
+        return;
+    }
+    summary.title = formatDate(policy.received);
+    const config = policy.config;
+    const entries = [
+        ['Last received', formatDate(policy.received)],
+        ['Package', policy.package],
+        ['Transport interfaces', config.interfaces?.join(', ')],
+        ['Transport interface state', Object.entries(policy.devices ?? {}).map(([name, device]) =>
+            name + ' · ' + (device.present === false ? 'Absent' : device.up === true ? 'Up' :
+                device.up === false ? 'Down' : 'Not reported')).join(', ') || null],
+        ['SSID allowlist', config.ssid_list?.length ? config.ssid_list.join(', ') : config.ssid_list ? 'Empty' : null],
+        ['Local BSSs reported by usteer', policy.managed_bssids?.length],
+        ['Peers seen by this AP', policy.peers?.length ? policy.peers.join(', ') : policy.peers ? 'None reported' : null],
+        ['Reported event log types', config.event_log_types?.length ? config.event_log_types.join(', ') :
+            config.event_log_types ? 'Empty' : null],
+    ];
+    if (policy.expected) {
+        const {site, different, missing} = policy.expected;
+        const comparison = [
+            different.length ? 'Different settings · ' + different.join(', ') : null,
+            missing.length ? 'Settings not reported · ' + missing.join(', ') : null,
+        ].filter(Boolean).join(' · ');
+        entries.push(['Site policy · ' + site, comparison || 'Matches reported settings']);
+    }
+    const fields = addText(details, 'dl', '', 'station-fields');
+    for (const [label, value] of entries) {
+        addText(fields, 'dt', label, 'muted');
+        addText(fields, 'dd', value ?? 'Not reported');
+    }
+    addText(details, 'pre', Object.keys(config).length ? JSON.stringify(config, null, 2) : 'No policy fields reported.');
+}
 function showTopology(aps) {
     const state = field('radio-state');
     const count = aps.reduce((total, ap) => total + ap.radios.length, 0);
@@ -1114,12 +1171,17 @@ function showTopology(aps) {
     if (signature === topologySignature) return;
     topologySignature = signature;
     const groups = field('radio-groups');
+    const expanded = new Set([...groups.querySelectorAll('details[open]')].map(details => details.dataset.ap));
     groups.replaceChildren();
     for (const [index, ap] of aps.entries()) {
         const group = addText(groups, 'div', '', 'radio-group');
         const heading = addText(group, 'h3', ap.name);
         heading.id = 'radio-ap-' + index;
         if (ap.ips.length) heading.title = ap.ips.join(' · ');
+        showPolicy(group, ap.usteer);
+        const details = group.querySelector('details');
+        details.dataset.ap = [ap.name, ...ap.ips].join(' · ');
+        details.open = expanded.has(details.dataset.ap);
         if (!ap.radios.length) {
             addText(group, 'p', 'No current radio data.', 'muted');
             continue;
@@ -1127,18 +1189,25 @@ function showTopology(aps) {
         const table = addText(addText(group, 'div', '', 'scroll radio-scroll'), 'table', '');
         table.setAttribute('aria-labelledby', heading.id);
         const header = table.createTHead().insertRow();
-        for (const name of ['Radio / interface', 'SSID', 'BSSID', 'Band / frequency', 'Channel width', 'Wi-Fi generation']) {
+        for (const name of ['Radio / interface', 'SSID', 'BSSID', 'Band / frequency', 'Channel width', 'Wi-Fi generation',
+            'usteer participation', 'FT & AP Configuration']) {
             addText(header, 'th', name).scope = 'col';
         }
         const cells = table.createTBody();
         for (const radio of ap.radios) {
             const row = cells.insertRow();
             addText(row, 'td', [radio.phy, radio.bss].filter(Boolean).join(' · ') || '—', 'mono');
-            addText(row, 'td', radio.ssid);
+            const ssid = addText(row, 'td', radio.ssid ?? 'Unknown');
+            if (radio.ssid_source === 'neighbor_report') ssid.title = 'SSID from the usteer neighbor report';
             addText(row, 'td', radio.bssid, 'mono');
-            addText(row, 'td', band(radio.freq, radio.channel));
+            const frequency = addText(row, 'td', band(radio.freq, radio.channel));
+            if (radio.noise != null) frequency.title = 'usteer noise floor: ' + radio.noise + ' dBm';
             addText(row, 'td', radio.ap_width == null ? '—' : radio.ap_width + ' MHz');
             addText(row, 'td', radio.generation);
+            addText(row, 'td', {managed:'Managed', excluded:'Excluded'}[radio.usteer] ?? 'Unknown');
+            const ft = [radio.ft_akms?.join(', '), radio.mobility_domain ? 'MD ' + radio.mobility_domain : null,
+                radio.ft_iface, radio.pmf != null ? 'PMF ' + ['Disabled', 'Optional', 'Required'][radio.pmf] : null].filter(Boolean);
+            addText(row, 'td', ft.join(' · ') || '—').title = 'Generated hostapd configuration';
         }
     }
 }
@@ -1148,7 +1217,8 @@ function showStatistics(stats) {
     for (const [id, rows, columns] of [
         ['stats-top', stats.top, ['switches', 'ft']],
         ['stats-issues', stats.issues, ['non_ft', 'ack', 'key']],
-        ['stats-ssids', stats.ssids, ['connections', 'ft', 'switches', 'non_ft']],
+        ['stats-ssids', stats.ssids, ['connections', 'switches', 'ft_share', 'ft_sae', 'ft_psk', 'ft_other',
+            'ft_akm_unknown', 'non_ft', 'auth_unknown']],
     ]) {
         const table = field(id);
         table.replaceChildren();
@@ -1157,8 +1227,25 @@ function showStatistics(stats) {
             const row = table.insertRow();
             if (item.mac) clientDetails(row.insertCell(), item, {showMissing:true});
             else addText(row, 'td', item.ssid);
-            for (const column of columns) addText(row, 'td', item[column]);
+            for (const column of columns) {
+                if (column === 'ft_share') {
+                    const share = item.classified ? Math.round(100 * item.ft_switches / item.classified) + '% (' +
+                        item.ft_switches + '/' + item.classified + ')' : '—';
+                    addText(row, 'td', share).title = 'FT switches among switches with a reported authentication type';
+                } else addText(row, 'td', item[column]);
+            }
         }
+    }
+    const steering = field('stats-steering');
+    steering.replaceChildren();
+    for (const [key, label] of [
+        ['manual_requests_sent', 'Manual requests sent'],
+        ['manual_targets_observed', 'Requested targets later observed'],
+        ['accepted_replies', 'Accepted BTM replies observed'],
+        ['rejected_replies', 'Rejected BTM replies observed'],
+        ['usteer_signal_or_load_kicks', 'usteer signal or load kick events observed'],
+    ]) {
+        addText(steering, 'li', label + ' · ' + (stats.steering_observations?.[key] ?? '—'));
     }
 }
 async function refreshStatistics() {

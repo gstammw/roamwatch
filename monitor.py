@@ -23,10 +23,10 @@ from zoneinfo import ZoneInfo
 from clients import METRIC_TTL, TELEMETRY, FritzInventory, StationMetrics, VendorLookup, canonical_mac, integer_text
 from deployments import (SIGHTING_MAX_AGE, STATION_TIMEOUT, Deployments, agent_reports, agent_version, connected_nodes,
                          deployment_action, initialize_deployments, prune_actions, record_action, station_candidates,
-                         steering_block_reason)
-from roaming import ACK_PATTERN, KEY_PATTERN, build_statistics, log_comment
+                         steering_block_reason, target_association_observed)
+from roaming import ACK_PATTERN, KEY_PATTERN, ROAM_WINDOW, build_statistics, log_comment, steering_observations
 from syslog_server import BoundedRequests, LimitedSyslogServer, RELAY_SOCKET, local_relay
-from wifi import signed_signal
+from wifi import KICK_SETTINGS, normalize_policy, reported_ssid, signed_signal, station_security, valid_ssid
 
 LOG = logging.getLogger("wifi-monitor")
 DB = os.environ.get("MONITOR_DB", "/data/monitor.sqlite3")
@@ -145,6 +145,14 @@ def initialize():
                 bssid TEXT NOT NULL, ssid TEXT NOT NULL, ft_enabled INTEGER, freq INTEGER, seen REAL, reported_at REAL,
                 PRIMARY KEY (ap, bss)
             );
+            CREATE TABLE IF NOT EXISTS usteer_policy (
+                ap TEXT PRIMARY KEY COLLATE NOCASE, received REAL NOT NULL, snapshot TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS association_akm (
+                ap TEXT COLLATE NOCASE, bssid TEXT, mac TEXT, started REAL, akm TEXT, reported REAL NOT NULL,
+                PRIMARY KEY (ap, bssid, mac, started, akm)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS association_akm_reported ON association_akm(reported);
         """)
         # Old rows retain their stored frequency and have unknown SSID/BSSID/FT.
         for table, columns in (
@@ -250,7 +258,12 @@ def trim_for_storage(conn):
 
 
 def evict_old_logs(conn):
-    return conn.execute("""
+    evidence = conn.execute("""
+        DELETE FROM association_akm WHERE (ap, bssid, mac, started, akm) IN (
+            SELECT ap, bssid, mac, started, akm FROM association_akm ORDER BY reported LIMIT 128
+        )
+    """).rowcount
+    return evidence + conn.execute("""
         DELETE FROM logs WHERE id IN (SELECT id FROM logs ORDER BY id LIMIT 256)
     """).rowcount
 
@@ -290,6 +303,8 @@ def store_received(rows):
     logs = []
     changes = []
     agents = []
+    policies = []
+    association_akms = []
     for row in rows:
         if row is None:
             continue
@@ -301,6 +316,10 @@ def store_received(rows):
         except (ValueError, RecursionError):
             continue
         if not isinstance(sample, dict):
+            continue
+        if sample.get("kind") == "usteer_policy":
+            if policy := normalize_policy(sample):
+                policies.append((row[2], row[1], json.dumps(policy)))
             continue
         if sample.get("kind") == "agent":
             version = agent_version(sample.get("version"))
@@ -322,9 +341,17 @@ def store_received(rows):
                 METRICS.accept(bssid, mac, sample)
             else:
                 METRICS.accept_link(bssid, mac, sample)
+                seconds = sample.get("connected_seconds")
+                if type(seconds) is int and 0 <= seconds <= RETENTION * 86400:
+                    akm = station_security(sample.get("wpa"), sample.get("akm"), None)["akm"]
+                    if akm in ("FT-SAE", "FT-SAE-EXT-KEY", "FT-PSK", "FT-PSK-SHA384", "FT-802.1X",
+                               "FT-802.1X-SHA384", "FT-802.1X-SHA384-Unrestricted", "FT-FILS-SHA256", "FT-FILS-SHA384"):
+                        association_akms.append((row[2], bssid, mac, row[0] - seconds, akm, row[0]))
+        elif kind == "associations":
+            METRICS.accept_associations(row[2], bssid, sample, row[1])
         elif kind == "bss":
             bss, ssid = sample.get("bss"), sample.get("ssid")
-            if isinstance(bss, str) and re.fullmatch(r"[\w.-]{1,32}", bss) and isinstance(ssid, str) and 0 < len(ssid.encode(errors="replace")) <= 32:
+            if isinstance(bss, str) and re.fullmatch(r"[\w.-]{1,32}", bss) and (valid_ssid(ssid) or ssid == ""):
                 ft = sample.get("ft_enabled")
                 freq = sample.get("freq")
                 freq = int_or_none(freq) or integer_text(freq, 6)
@@ -333,10 +360,10 @@ def store_received(rows):
                     logs = []
                 changes.append((UPSERT_RADIO, [(row[2], bss, bssid, ssid, int(ft) if ft in ("0", "1") else None,
                                                 freq if freq and 0 < freq <= 100_000 else None, row[1], row[0])]))
-                METRICS.accept_bss(row[2], bss, bssid, ssid, sample)
+                METRICS.accept_bss(row[2], bss, bssid, ssid or None, dict(sample, received=row[1]))
     if logs:
         changes.append((INSERT_LIVE_LOG, logs))
-    if changes or agents:
+    if changes or agents or policies or association_akms:
         def write(conn):
             for statement, batch in changes:
                 if statement == INSERT_LIVE_LOG:
@@ -349,8 +376,14 @@ def store_received(rows):
                     period=excluded.period, hostname=excluded.hostname
                 WHERE excluded.seen >= telemetry_agents.seen
                 """, agents)
+            conn.executemany("""
+                INSERT INTO usteer_policy VALUES (?, ?, ?)
+                ON CONFLICT(ap) DO UPDATE SET received=excluded.received, snapshot=excluded.snapshot
+                WHERE excluded.received >= usteer_policy.received
+                """, policies)
+            conn.executemany("INSERT OR IGNORE INTO association_akm VALUES (?, ?, ?, ?, ?, ?)", association_akms)
 
-        write_received(write, sum(len(batch) for _, batch in changes) + len(agents))
+        write_received(write, sum(len(batch) for _, batch in changes) + len(agents) + len(policies) + len(association_akms))
 
 
 class SyslogHandler(socketserver.BaseRequestHandler):
@@ -390,10 +423,13 @@ def observer_state(snapshot, received, aliases, radio_names):
         ap_ip = origin if sep else None
         bssid = canonical_mac(row.get("bssid"))
         ap = aliases.get(origin) or radio_names.get(bssid) or ap_ip or name
+        ssid, ssid_source = reported_ssid(row, bssid)
+        freq = int_or_none(row.get("freq"))
         nodes[name] = {
             "node": name, "ap": ap, "ap_ip": ap_ip, "radio": radio or name,
-            "ssid": row.get("ssid"), "bssid": bssid,
-            "freq": int_or_none(row.get("freq")), "associated": int_or_none(row.get("n_assoc")),
+            "ssid": ssid, "ssid_source": ssid_source, "bssid": bssid,
+            "freq": freq if freq and 0 < freq <= 100_000 else None,
+            "associated": int_or_none(row.get("n_assoc")), "noise": signed_signal(row.get("noise")),
         }
     clients = []
     for mac, associations in snapshot["get_clients"].items():
@@ -419,6 +455,77 @@ def observer_state(snapshot, received, aliases, radio_names):
         "unique_clients": len(counts), "stale_after_seconds": STALE_SECONDS,
         "nodes": sorted(nodes.values(), key=lambda row: (row["ap"], row["radio"])),
         "clients": sorted(clients, key=lambda row: (row["ap"], row["mac"])),
+    }
+
+
+def live_associations(observer, aliases):
+    """Merge complete local association lists with the observer's current BSS view."""
+    fresh_observer = observer is not None and not observer["stale"]
+    direct = METRICS.associations()
+    now = time.time()
+    nodes = {node["node"]: node for node in observer["nodes"]} if fresh_observer else {}
+    reports = {}
+    by_bssid = {}
+    for node in nodes.values():
+        if node["bssid"]:
+            by_bssid.setdefault(node["bssid"], []).append(node)
+    if fresh_observer:
+        for client in observer["clients"]:
+            age = client["seen_ms"]
+            signal = client["signal"] if age is not None and 0 <= age / 1000 <= STALE_SECONDS - (
+                max(0, now - observer["received"])) else None
+            reports[client["mac"], client["node"]] = dict(client, source="usteer", signal=signal,
+                                                         signal_source="usteer" if signal is not None else None,
+                                                         observed_at=observer["received"], observer_node=client["node"])
+    direct_membership = {}
+    for bss, received, members in direct:
+        bssid, ap_ip = bss["bssid"], bss["ap_ip"]
+        names = {bss["ap"].casefold(), (aliases.get(ap_ip) or bss["ap"]).casefold()}
+        matches = [node for node in by_bssid.get(bssid, ())
+                   if (ap_ip and ap_ip == node["ap_ip"]) or node["ap"].casefold() in names]
+        match = matches[0] if len(matches) == 1 else None
+        node_key = match["node"] if match else f'{ap_ip or bss["ap"]}#hostapd.{bss["bss"]}'
+        if node_key in nodes and not match:
+            node_key = f"agent:{node_key}:{bssid}"
+        old_node = match or {}
+        ap = aliases.get(ap_ip) or (old_node.get("ap") if match else None) or bss["ap"]
+        node = {**old_node, **bss, "node": node_key, "radio": "hostapd." + bss["bss"],
+                "ap": ap, "ap_ip": ap_ip or old_node.get("ap_ip"), "ssid_source": "hostapd" if bss["ssid"] else None,
+                "ssid": bss["ssid"] or old_node.get("ssid"), "freq": bss["freq"] or old_node.get("freq")}
+        if not bss["ssid"]:
+            node["ssid_source"] = old_node.get("ssid_source")
+        if bss["active"]:
+            nodes[node_key] = node
+        else:
+            nodes.pop(node_key, None)
+        direct_membership[node_key] = members
+        for mac in members:
+            older = reports.get((mac, node_key), {})
+            local = METRICS.lookup(bssid, mac).get("signal")
+            remote_signal = older.get("signal") if older.get("freq") == node["freq"] else None
+            reports[mac, node_key] = {
+                **node, "mac": mac, "source": "hostapd", "observed_at": received, "seen_ms": None,
+                "signal": local if local is not None else remote_signal,
+                "signal_source": "iw" if local is not None else "usteer" if remote_signal is not None else None,
+                "observer_node": older.get("observer_node") if node["ssid"] == old_node.get("ssid") else None,
+            }
+    clients = [client for (mac, node), client in reports.items()
+               if node not in direct_membership or mac in direct_membership[node]]
+    counts = {}
+    for client in clients:
+        counts[client["mac"]] = counts.get(client["mac"], 0) + 1
+    for client in clients:
+        client["ambiguous"] = counts[client["mac"]] > 1
+        signal, noise = client["signal"], client.get("noise")
+        if client["signal_source"] == "usteer" and signal is not None and noise is not None:
+            client["estimated_snr"] = signal - noise
+    return {
+        "clients": sorted(clients, key=lambda row: (row["ap"], row["mac"], row["node"])),
+        "nodes": sorted(nodes.values(), key=lambda row: (row["ap"], row["radio"])),
+        "unique_clients": len(counts), "has_data": fresh_observer or bool(direct),
+        "observer_received": observer["received"] if fresh_observer else None,
+        "observer_stale_seconds": STALE_SECONDS, "agent_stale_seconds": METRIC_TTL,
+        "direct_bsses": len(direct),
     }
 
 
@@ -484,7 +591,9 @@ def wireless_topology(access_points, observer):
     groups, by_ip, by_name = {}, {}, {}
     for ap in access_points:
         key = ap["log_ap"].casefold()
-        group = groups.setdefault(key, {"name": ap["name"], "ips": [], "radios": []})
+        group = groups.setdefault(key, {"name": ap["name"], "ips": [], "radios": [], "usteer": ap.get("usteer")})
+        if ap.get("usteer"):
+            group["usteer"] = ap["usteer"]
         if ap["ip"]:
             group["ips"].append(ap["ip"])
             by_ip[ap["ip"]] = group
@@ -496,27 +605,104 @@ def wireless_topology(access_points, observer):
     for bssid, bss in live_bsses.items():
         node = nodes_by_bssid.get(bssid, {})
         hostname = bss["ap"]
-        group = by_ip.get(node.get("ap_ip")) or groups.get(hostname) or by_name.get(hostname)
+        group = by_ip.get(bss["ap_ip"]) or groups.get(hostname) or by_name.get(hostname) or by_ip.get(node.get("ap_ip"))
         if group is None:
             group = groups.setdefault(hostname, {"name": hostname, "ips": [], "radios": []})
         if bss["active"]:
-            group["radios"].append(bss)
+            policy = group.get("usteer")
+            membership = None
+            if policy and policy["fresh"]:
+                managed = policy.get("managed_bssids")
+                allowlist = policy["config"].get("ssid_list")
+                if managed is not None and bssid in managed:
+                    membership = "managed"
+                elif allowlist and bss["ssid"] and bss["ssid"] not in allowlist:
+                    membership = "excluded"
+            radio = dict(bss, usteer=membership, ssid=bss["ssid"] or node.get("ssid"),
+                         ssid_source="hostapd" if bss["ssid"] else node.get("ssid_source"),
+                         noise=node.get("noise") if observer and not observer["stale"]
+                         and bss["freq"] == node.get("freq") else None)
+            radio.pop("observed_at")
+            group["radios"].append(radio)
     if observer and not observer["stale"]:
         for node in nodes:
             bssid, ssid = node["bssid"], node["ssid"]
             if bssid and (bssid in live_bsses or nodes_by_bssid.get(bssid) is not node):
                 continue
-            if not isinstance(ssid, str) or not ssid:
+            if not ssid and not bssid:
                 continue
             group = by_ip.get(node["ap_ip"]) or groups.get(node["ap"].casefold()) or by_name.get(node["ap"].casefold())
             if group is not None:
                 group["radios"].append({
                     "bss": node["radio"].removeprefix("hostapd."), "bssid": bssid,
-                    "ssid": ssid, "freq": node["freq"],
+                    "ssid": ssid, "freq": node["freq"], "ssid_source": node["ssid_source"], "noise": node["noise"],
                 })
     for group in groups.values():
-        group["radios"].sort(key=lambda row: (row["freq"] or 0, row.get("phy") or "", row["ssid"].casefold(), row["bss"]))
+        group["radios"].sort(key=lambda row: (row["freq"] or 0, row.get("phy") or "",
+                                             (row["ssid"] or "").casefold(), row["bss"]))
     return sorted(groups.values(), key=lambda group: (group["name"].casefold(), group["ips"]))
+
+
+def site_inventory():
+    """Read optional site names and expected usteer fields from enrollment inventory."""
+    try:
+        inventory = json.loads(Path("/config/sites.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(inventory, dict):
+        return {}
+    sites, aps = inventory.get("sites"), inventory.get("access_points")
+    if not isinstance(sites, dict) or not isinstance(aps, list):
+        return {}
+    entries = {}
+    for ap in aps:
+        if not isinstance(ap, dict):
+            continue
+        name, site = ap.get("name"), ap.get("site")
+        if not isinstance(name, str) or not isinstance(site, str):
+            continue
+        definition = sites.get(site)
+        if not isinstance(definition, dict):
+            continue
+        expected = normalize_policy({"config": definition.get("expected_usteer"), "version": 1, "period": 60})
+        entries[name.casefold()] = (site, expected["config"] if expected else {})
+    return entries
+
+
+def policy_status(conn, access_points, now):
+    rows = conn.execute("SELECT ap, received, snapshot FROM usteer_policy")
+    policies = {}
+    sites = site_inventory()
+    for ap, received, raw in rows:
+        policy = json.loads(raw)
+        settings = policy["config"]
+        missing = [key for key in KICK_SETTINGS if key not in settings]
+        deviations = [key for key, value in KICK_SETTINGS.items() if key in settings and settings[key] != value]
+        policy.update(received=received, fresh=now - received <= policy["period"] * 3,
+                      kick_settings="deviation" if deviations else "unknown" if missing else "non_enforcing",
+                      kick_deviations=deviations)
+        policies[ap.casefold()] = policy
+
+    for ap in access_points:
+        policy = policies.pop(ap["log_ap"].casefold(), None) or policies.pop(ap["name"].casefold(), None)
+        if policy:
+            ap["usteer"] = policy
+    for name, policy in policies.items():
+        access_points.append({"name": name, "log_ap": name, "ip": policy["ap_ip"], "state": "unreported",
+                              "seen": None, "update_required": False, "usteer": policy})
+    for ap in access_points:
+        if not (policy := ap.get("usteer")):
+            continue
+        site, expected = sites.get(ap["name"].casefold()) or sites.get(ap["log_ap"].casefold(), (None, {}))
+        if expected:
+            observed = policy["config"]
+            policy["expected"] = {
+                "site": site,
+                "missing": sorted(set(expected) - observed.keys()),
+                "different": sorted(key for key in expected.keys() & observed.keys()
+                                    if expected[key] != observed[key]),
+            }
+    access_points.sort(key=lambda row: (row["name"].casefold(), row["ip"] or ""))
 
 
 def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, include_clients=True, include_topology=False):
@@ -545,23 +731,32 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
             observer = observer_state(payload, snapshot["received"], aliases, radio_names)
         access_points = access_point_inventory(conn, logs, observer["nodes"] if observer else [],
                                                radio_names, aliases, deployments, targets)
+        if include_topology:
+            policy_status(conn, access_points, time.time())
     health = connection_health(observer, observer_enabled)
     if include_topology:
         return {"access_points": wireless_topology(access_points, observer), "health": health}
     ssids = {row["ssid"] for row in radios if row["ssid"]} | historical_ssids
     if observer:
-        now = time.time()
-        fresh = not observer["stale"] and now - snapshot["received"] <= deployments.freshness
         ssids.update(node["ssid"] for node in observer["nodes"] if isinstance(node["ssid"], str) and node["ssid"])
-        for client in observer["clients"]:
+    live = live_associations(observer, aliases) if include_clients else None
+    if live:
+        now = time.time()
+        fresh = observer and not observer["stale"] and now - snapshot["received"] <= deployments.freshness
+        ssids.update(node["ssid"] for node in live["nodes"] if node["ssid"])
+        enrichment = {}
+        legacy_clients = observer["clients"] if observer else []
+        for client in live["clients"] + legacy_clients:
             mac, bssid = client["mac"], client["bssid"]
-            client.update(vendors.lookup(mac))
-            client.update(fritz.lookup(mac, client["ssid"], include_inactive=True))
-            client["rates"] = METRICS.lookup(bssid, mac)
-            client["ap_width"] = METRICS.ap_width(bssid, client["freq"])
-            client["wifi_security"] = METRICS.link(bssid, mac)
-            node = client["node"]
-            if fresh and not steering_block_reason(payload, node, mac, targets):
+            key = mac, bssid, client["ssid"], client["freq"]
+            if key not in enrichment:
+                details = vendors.lookup(mac) | fritz.lookup(mac, client["ssid"], include_inactive=True)
+                enrichment[key] = dict(details, rates=METRICS.lookup(bssid, mac),
+                                       ap_width=METRICS.ap_width(bssid, client["freq"]),
+                                       wifi_security=METRICS.link(bssid, mac))
+            client.update(enrichment[key])
+            node = client.get("observer_node", client["node"])
+            if node and fresh and not client["ambiguous"] and not steering_block_reason(payload, node, mac, targets):
                 candidates = station_candidates(payload, snapshot["received"], node, mac, now,
                                                 allowed_bssids=deployments.allowed_bssids)
                 client["roam_targets"] = sum(candidate["nr"] is not None for candidate in candidates)
@@ -571,6 +766,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
         "ssids": sorted(ssids, key=lambda name: (name.casefold(), name)),
         "observer_enabled": observer_enabled,
         "observer": observer,
+        "live": live,
         "health": health,
         "storage": storage_status(),
     }
@@ -611,6 +807,7 @@ def deployment_overview(conn, aliases, deployments, observer_enabled):
     status["health"] = connection_health(observer, observer_enabled)
     status["access_points"] = access_point_inventory(
         conn, syslog, nodes, names, aliases, deployments, {ap["ip"]: ap["name"] for ap in targets})
+    policy_status(conn, status["access_points"], time.time())
     status["history"] = [dict(row) for row in conn.execute("""
         SELECT at, ap, action, result FROM action_history ORDER BY id DESC LIMIT 20
     """)]
@@ -656,14 +853,34 @@ def find_logs(query, events_only, aliases=None):
 def read_statistics(hours, aliases=None):
     if hours not in (1, 24, 168):
         raise ValueError("Choose a 1-hour, 24-hour or 7-day window.")
+    since = time.time() - hours * 3600
     with database() as conn:
         rows = conn.execute("""
-            SELECT ap, bss, mac, kind, at, auth, message, ssid, bssid, ft_enabled FROM logs
-            WHERE at >= ? AND mac IS NOT NULL AND service = 'hostapd'
-                AND (kind = 'connected' OR message LIKE ? OR message LIKE ?)
-            ORDER BY at, id
-            """, (time.time() - hours * 3600, ACK_PATTERN, KEY_PATTERN)).fetchall()
-    return build_statistics(rows)
+            SELECT l.ap, l.bss, l.mac, l.kind, l.at, l.auth, l.message, l.ssid, l.bssid, l.ft_enabled,
+                   CASE WHEN l.kind = 'connected' AND l.auth = 'ft' THEN (
+                       SELECT CASE WHEN count(DISTINCT e.akm) = 1 THEN min(e.akm) END
+                       FROM association_akm e
+                       WHERE e.ap = l.ap AND e.bssid = l.bssid AND e.mac = l.mac
+                         AND e.started BETWEEN l.at - 2 AND l.at + 2 AND e.reported >= l.at
+                         AND (SELECT count(DISTINCT other.at || '/' || coalesce(other.auth, '')) FROM logs other
+                              WHERE other.mac = e.mac AND other.ap = e.ap AND other.bssid = e.bssid
+                                AND other.kind = 'connected' AND other.at BETWEEN e.started - 2 AND e.started + 2) = 1
+                   ) END AS akm
+            FROM logs l
+            WHERE l.at >= ? AND l.mac IS NOT NULL AND l.service = 'hostapd'
+                AND (l.kind = 'connected' OR (l.at >= ? AND (l.message LIKE ? OR l.message LIKE ?)))
+            ORDER BY l.at, l.id
+            """, (since - ROAM_WINDOW, since, ACK_PATTERN, KEY_PATTERN)).fetchall()
+        actions = dict(conn.execute("""
+            SELECT result, count(*) FROM action_history WHERE at >= ? AND action = 'Steering' GROUP BY result
+            """, (since,)))
+        observations = steering_observations(conn.execute("""
+            SELECT service, message FROM logs WHERE at >= ? AND (
+                (service = 'hostapd' AND (message LIKE '%BSS-TM-RESP%' OR message LIKE '%BSS%transition%response%'))
+                OR (service = 'usteer' AND (message LIKE '%signal_kick%' OR message LIKE '%load_kick_client%')))
+            """, (since,)), actions.get("Request sent", 0))
+        observations["manual_targets_observed"] = actions.get("Target association observed", 0)
+    return dict(build_statistics(rows, since=since), steering_observations=observations)
 
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -813,14 +1030,9 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "The station query expired."})
             else:
                 result = json.loads(row["result"]) if row["result"] else {"pending": True}
-                if result.get("sent") and report and now - report["received"] <= deployments.freshness:
+                if result.get("sent") and not result.get("roamed") and report and now - report["received"] <= deployments.freshness:
                     snapshot = json.loads(report["snapshot"])
-                    goal = json.loads(row["steer"])
-                    target = snapshot["remote_info"].get(goal["target"])
-                    result["roamed"] = (
-                        connected_nodes(snapshot, row["mac"]) == [goal["target"]]
-                        and isinstance(target, dict) and canonical_mac(target.get("bssid")) == goal["target_bssid"]
-                    )
+                    result["roamed"] = target_association_observed(snapshot, json.loads(row["steer"]), row["mac"])
                 self.send_json(200, result)
             return
         mac = query.get("mac", [""])[0].lower()
@@ -945,6 +1157,8 @@ def cleanup(stop):
                 conn.execute("DELETE FROM station_queries WHERE created < ?", (now - 300,))
                 prune_actions(conn, now)
                 conn.execute("DELETE FROM observer WHERE received < ?", (now - max(3600, STALE_SECONDS),))
+                conn.execute("DELETE FROM usteer_policy WHERE received < ?", (now - RETENTION * 86400,))
+                conn.execute("DELETE FROM association_akm WHERE reported < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM radios WHERE seen < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM telemetry_agents WHERE seen < ?", (now - RETENTION * 86400,))
             if expired < 5000:

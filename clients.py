@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
-from wifi import GENERATIONS, station_security
+from wifi import GENERATIONS, signed_signal, station_security
 
 LOG = logging.getLogger("wifi-monitor")
 MAC = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
@@ -249,12 +249,18 @@ class StationMetrics:
         self._entries = {}
         self._links = {}
         self._bsses = {}
+        self._associations = {}
         self._lock = threading.Lock()
 
     def accept(self, bssid, mac, row, now=None):
         now = time.monotonic() if now is None else now
         counters = tuple(nonnegative(row.get(k)) for k in ("tx_bytes", "rx_bytes"))
         value = {key: nonnegative(row.get(key)) for key in ("tx_rate", "rx_rate", "tx_width", "rx_width")}
+        value["signal"] = signed_signal(row.get("signal"))
+        for field in ("tx_packets", "tx_retries", "tx_failed"):
+            counter = row.get(field)
+            if type(counter) is int and 0 <= counter < 2**64:
+                value[field] = counter
         for key in ("tx_width", "rx_width"):
             if row.get(key) == "80+80":
                 value[key] = "80+80"
@@ -280,7 +286,9 @@ class StationMetrics:
     def client_macs(self):
         cutoff = time.monotonic() - METRIC_TTL
         with self._lock:
-            return {mac for (_, mac), (seen, _, _) in self._entries.items() if seen >= cutoff}
+            return ({mac for (_, mac), (seen, _, _) in self._entries.items() if seen >= cutoff}
+                    | {mac for seen, _, members in self._associations.values()
+                       if seen >= cutoff for mac in members})
 
     def accept_link(self, bssid, mac, row):
         generation = row.get("generation")
@@ -303,16 +311,59 @@ class StationMetrics:
         if not state and not freq:  # Old inventory-only messages carry no live state.
             return
         generation, width, phy = (row.get(key) for key in ("generation", "ap_width", "phy"))
+        try:
+            ap_ip = str(ipaddress.IPv4Address(row.get("ap_ip")))
+        except ipaddress.AddressValueError:
+            ap_ip = None
         radio = {
             "ap": ap, "bss": bss, "bssid": bssid, "ssid": ssid, "freq": freq or None,
+            "ap_ip": ap_ip,
             "channel": integer_text(row.get("channel"), 3) or None,
             "phy": phy if isinstance(phy, str) and re.fullmatch(r"[\w.-]{1,32}", phy) else None,
             "active": state == "ENABLED" if state else bool(freq),
             "ap_width": "80+80" if width == "80+80" else integer_text(width, 4) or None,
             "generation": LIVE_GENERATIONS.get(generation) if isinstance(generation, str) else None,
         }
+        domain, ft_iface, pmf, akms = (row.get(key) for key in ("mobility_domain", "ft_iface", "pmf", "ft_akms"))
+        radio["mobility_domain"] = domain.lower() if isinstance(domain, str) and re.fullmatch(r"[a-fA-F0-9]{4}", domain) else None
+        radio["ft_iface"] = ft_iface if isinstance(ft_iface, str) and re.fullmatch(r"[\w.-]{1,32}", ft_iface) else None
+        radio["pmf"] = int(pmf) if isinstance(pmf, str) and pmf in ("0", "1", "2") else None
+        radio["ft_akms"] = (akms.split(",") if isinstance(akms, str) and len(akms) <= 128
+                            and re.fullmatch(r"FT-[A-Z0-9-]+(?:,FT-[A-Z0-9-]+)*", akms) else None)
+        received = row.get("received", 0)
         with self._lock:
-            self._bsses[bssid] = (time.monotonic(), radio)
+            old = self._bsses.get(bssid)
+            if not old or old[1]["observed_at"] <= received:
+                radio["observed_at"] = received
+                self._bsses[bssid] = (time.monotonic(), radio)
+
+    def accept_associations(self, ap, bssid, row, received):
+        members = row.get("members")
+        if type(row.get("version")) is not int or row["version"] != 1 or not isinstance(members, list) or len(members) > 512:
+            return
+        members = frozenset(canonical_mac(mac) for mac in members)
+        if None in members:
+            return
+        with self._lock:
+            key = ap, bssid
+            previous = self._associations.get(key)
+            if not previous or previous[1] <= received:
+                self._associations[key] = (time.monotonic(), received, members)
+
+    def associations(self):
+        cutoff = time.monotonic() - METRIC_TTL
+        with self._lock:
+            inventories = []
+            for bssid, (seen, bss) in self._bsses.items():
+                if seen < cutoff:
+                    continue
+                if not bss["active"]:
+                    inventories.append((bss, bss["observed_at"], frozenset()))
+                    continue
+                report = self._associations.get((bss["ap"], bssid))
+                if report and report[0] >= cutoff:
+                    inventories.append((bss, report[1], report[2]))
+            return inventories
 
     def ap_width(self, bssid, freq):
         with self._lock:
@@ -334,3 +385,4 @@ class StationMetrics:
             self._entries = {key: val for key, val in self._entries.items() if val[0] >= cutoff}
             self._links = {key: val for key, val in self._links.items() if val[0] >= cutoff}
             self._bsses = {key: val for key, val in self._bsses.items() if val[0] >= cutoff}
+            self._associations = {key: val for key, val in self._associations.items() if val[0] >= cutoff}
