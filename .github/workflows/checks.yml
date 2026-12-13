@@ -251,3 +251,43 @@ jobs:
           gh release upload "$tag" -R "$GITHUB_REPOSITORY" \
             "$work"/roamwatch-*-linux-amd64.tar.gz "$work/SHA256SUMS-linux-amd64.txt" \
             docs/releases/v0.2.0-rc.2-image-risk.md
+
+  attach-final-images:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_approved_images &&
+        github.ref == 'refs/heads/release/v0.2.0-publication' &&
+        github.repository == 'gstammw/roamwatch' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Fetch the pinned publication workflow and the RC tag
+        run: |
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA" "refs/tags/v0.2.0-rc.2:refs/tags/v0.2.0-rc.2"
+          git checkout --detach "$GITHUB_SHA"
+      - name: Verify the approved RC2 archives and attach them to the final draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          draft=v0.2.0
+          approval=docs/releases/v0.2.0-rc.2-images.json
+          risk=docs/releases/v0.2.0-rc.2-image-risk.md
+          compose=docs/releases/compose.prebuilt.yaml
+          rc=$(jq -er .tag "$approval")
+          run=$(jq -er .staging_run "$approval")
+          source=$(git rev-parse "$rc^{commit}")
+          gh release view "$draft" --json isDraft,isPrerelease,targetCommitish |
+            jq -e --arg source "$source" '.isDraft and (.isPrerelease | not) and .targetCommitish == $source' >/dev/null
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          gh release download "$rc" --dir "$work" --pattern 'roamwatch-*-linux-amd64.tar.gz'
+          gh run download "$run" -p 'grype-*' -D "$work"
+          python3 scripts/check-approved-images.py "$approval" "$work" "$source"
+          gh release upload "$draft" "$work"/roamwatch-*-linux-amd64.tar.gz \
+            "$work/SHA256SUMS-linux-amd64.txt" "$risk" "$approval" "$compose"

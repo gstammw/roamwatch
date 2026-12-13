@@ -1,0 +1,6 @@
+# RoamWatch 0.2.0 uses the exact Linux amd64 images verified under RC2.
+services:
+  monitor:
+    image: roamwatch-monitor:0.2.0-rc.2
+  observer:
+    image: roamwatch-observer:0.2.0-rc.2
