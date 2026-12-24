@@ -1,0 +1,27 @@
+#!/bin/sh
+# Required Notice: Copyright (c) 2026 Gunther Stammwitz
+# License: https://polyformproject.org/licenses/noncommercial/1.0.0
+set -eu
+umask 077
+cd /etc/roamwatch-tls
+private() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c '%u:%g:%a' "$1")" = 0:0:600 ]
+}
+private active || exit 1
+slot=$(cat active)
+case "$slot" in ''|*[!0-9a-f]*) exit 1 ;; esac
+[ "${#slot}" = 64 ] && [ ! -L "$slot" ] && [ "$(stat -c '%u:%g:%a' "$slot")" = 0:0:700 ] || exit 1
+cd "$slot"
+for file in client.crt client.key server-ca.crt tunnel.conf validity; do
+    private "$file" || exit 1
+done
+read -r first last more < validity
+case "$first:$last" in :*|*:|*[!0-9:]*) exit 1 ;; esac
+[ -z "$more" ] && [ "$first" -lt "$last" ] || exit 1
+# A clock outside the enrolled window must never turn on plaintext.
+while :; do
+    now=$(date +%s)
+    if [ "$now" -ge "$first" ] && [ "$now" -lt "$last" ]; then break; fi
+    sleep 30
+done
+exec /usr/bin/stunnel tunnel.conf

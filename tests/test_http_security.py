@@ -2,9 +2,11 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import ssl
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 import monitor
+import telemetry_worker
 
 
 class HttpSecurityTests(unittest.TestCase):
@@ -21,7 +24,8 @@ class HttpSecurityTests(unittest.TestCase):
         monitor.initialize()
         self.server = self.enterContext(monitor.ThreadingHTTPServer(("127.0.0.1", 0), monitor.WebHandler))
         self.server.credentials = b"audit:synthetic-web-password"
-        self.server.observer_auth = b"Bearer synthetic-observer-token-for-testing"
+        self.server.vendors = monitor.VendorLookup()
+        self.server.observer_enabled = True
         self.server.aliases = {}
         self.server.deployments = monitor.Deployments(True, 15, self.directory / "targets.json")
         self.server.fritz = monitor.FritzInventory(self.directory / "fritzboxes.json", 90)
@@ -42,11 +46,30 @@ class HttpSecurityTests(unittest.TestCase):
             return response.status, response.headers, response.read()
 
     def test_dashboard_and_data_require_web_auth(self):
-        for path in ("/", "/api/status", "/api/logs", "/api/events", "/api/deployments",
-                     "/api/station-details", "/api/statistics"):
+        for path in ("/", "/api/status", "/api/ingress", "/api/logs", "/api/events", "/api/deployments",
+                     "/api/station-details", "/api/statistics", "/api/btm-dialogs", "/api/roam-diagnostics"):
             with self.subTest(path=path):
                 self.assertEqual(self.request("GET", path), 401)
         self.assertEqual(self.request("GET", "/", self.auth), 200)
+
+    def test_btm_history_validates_station_and_filter(self):
+        for query in ("", "?mac=invalid", "?mac=02:00:00:00:00:21&initiator=unsupported"):
+            self.assertEqual(self.request("GET", "/api/btm-dialogs" + query, self.auth), 400)
+        code, headers, body = self.response(
+            "GET", "/api/btm-dialogs?mac=02:00:00:00:00:21&initiator=manual", self.auth
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(json.loads(body)["dialogs"], [])
+
+    def test_roaming_diagnostics_are_read_only_and_validate_scope(self):
+        path = "/api/roam-diagnostics?mac=02:00:00:00:00:21"
+        status, _, body = self.response("GET", path, self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["scopes"], [])
+        self.assertEqual(self.request("GET", path + "&site=site-a", self.auth), 400)
+        self.assertEqual(self.request("GET", "/api/roam-diagnostics?mac=invalid", self.auth), 400)
+        self.assertEqual(self.request("POST", "/api/roam-diagnostics", self.auth), 404)
 
     def test_dashboard_only_allows_its_own_scripts_styles_and_api(self):
         status, headers, document = self.response("GET", "/", self.auth)
@@ -64,20 +87,39 @@ class HttpSecurityTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
 
     def test_actions_require_web_auth_and_csrf(self):
-        headers = self.auth | {"Content-Type": "application/json"}
-        valid = headers | {"X-CSRF-Token": self.server.deployments.csrf}
+        self.server.browser_policy = monitor.BrowserPolicy(
+            {"mode": "legacy-actions", "origin": "https://monitor.example"})
+        _, _, session = self.response("GET", "/api/session", self.auth)
+        headers = self.auth | {"Content-Type": "application/json", "Origin": "https://monitor.example"}
+        valid = headers | {"X-CSRF-Token": json.loads(session)["csrf"]}
         for path in ("/api/deployments", "/api/station-details"):
             with self.subTest(path=path):
                 self.assertEqual(self.request("POST", path, data="{}"), 401)
                 self.assertEqual(self.request("POST", path, headers, "{}"), 403)
                 self.assertEqual(self.request("POST", path, valid, "{}"), 400)
 
-    def test_observer_uses_a_separate_token(self):
+    def test_observer_never_uses_the_dashboard(self):
         data = json.dumps({"remote_info": {}, "get_clients": {}})
-        self.assertEqual(self.request("POST", "/api/observer", self.auth, data), 401)
-        headers = {"Authorization": self.server.observer_auth.decode()}
-        self.assertEqual(self.request("POST", "/api/observer", headers, "{}"), 400)
-        self.assertEqual(self.request("POST", "/api/observer", headers, data), 200)
+        for headers in (self.auth, {"Authorization": "Bearer synthetic-observer-token-for-testing"}, {}):
+            self.assertEqual(self.request("GET", "/api/observer", headers), 404)
+            for path in ("/api/observer", "/api/observer/", "/api/observer?x=1"):
+                self.assertEqual(self.request("POST", path, headers, data), 404)
+        with monitor.database() as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM observer").fetchone())
+
+    def test_missing_ssh_keeps_observer_online_without_issuing_actions(self):
+        settings = {"TELEMETRY_DEPLOY": "1", "OBSERVER_IP": "192.0.2.200", "OBSERVER_SYSLOG_PORT": "5514"}
+        with patch.dict(os.environ, settings, clear=True), patch.object(telemetry_worker, "SSH_DIR", self.directory / "missing"):
+            report = telemetry_worker.TelemetryWorker(None).report()
+        snapshot = dict(report, remote_info={}, get_clients={}, syslog_relay="reachable")
+        response = monitor.observer_exchange(self.server.deployments, snapshot, time.monotonic_ns())
+        self.assertIsNone(response["deployment"])
+        self.assertIsNone(response["station_query"])
+        code, _, data = self.response("GET", "/api/deployments", self.auth)
+        self.assertEqual(code, 200)
+        status = json.loads(data)
+        self.assertEqual(status["health"]["observer"], "online")
+        self.assertTrue(status["worker"].startswith("SSH disabled:"))
 
     def test_fritz_status_is_authenticated_and_preserves_last_success_on_error(self):
         def integration_status():

@@ -12,7 +12,8 @@ services:
       WEB_BIND: ${MONITOR_WEB_BIND:-0.0.0.0}
       SYSLOG_BIND: ${MONITOR_SYSLOG_BIND:-0.0.0.0}
       WEB_USER: ${WEB_USER:-admin}
-      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
+      WEB_PASSWORD: ${WEB_PASSWORD:-}
+      COMMAND_AUDIT_MAX_MIB: ${COMMAND_AUDIT_MAX_MIB:-32}
       AP_TIMEZONE: ${AP_TIMEZONE:-Europe/Berlin}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       SYSLOG_MAX_ROWS: ${SYSLOG_MAX_ROWS:-250000}
@@ -30,6 +31,7 @@ services:
       - "${MONITOR_SYSLOG_LAN_IP:-${MONITOR_LAN_IP:-127.0.0.1}}:${MONITOR_SYSLOG_PORT:-5514}:5514/tcp"
     volumes:
       - monitor-data:/data
+      - monitor-audit:/audit
       - "${ROAMWATCH_CONFIG_DIR:-./config}:/config:ro"
     networks:
       backend: {}
@@ -38,6 +40,7 @@ services:
 
 volumes:
   monitor-data:
+  monitor-audit:
 
 networks:
   backend: {}

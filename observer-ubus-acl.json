@@ -1,0 +1,10 @@
+{
+  "user": "observer",
+  "publish": ["usteer"],
+  "listen": ["ubus.object.add"],
+  "access": {
+    "usteer": {
+      "methods": ["set_config", "remote_info", "get_clients"]
+    }
+  }
+}

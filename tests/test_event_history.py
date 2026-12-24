@@ -116,7 +116,7 @@ class EventHistoryTests(unittest.TestCase):
             "dropped": 0, "evicted_for_space": 0, "last_pressure": None, "last_error": None,
         }):
             with monitor.database() as conn:
-                conn.execute("INSERT INTO observer VALUES (1, ?, ?)", (self.now, "{}"))
+                conn.execute("INSERT INTO observer (id, received, snapshot) VALUES (1, ?, ?)", (self.now, "{}"))
                 conn.execute("INSERT INTO telemetry_deployments VALUES ('ap', 'job', 'queued', ?, '')", (self.now,))
             for i in range(120):
                 monitor.store_received([self.parse(f"marker-{i} " + "x" * 1024)] * 10)
@@ -146,9 +146,14 @@ class EventHistoryTests(unittest.TestCase):
             """)
             conn.execute("INSERT INTO logs VALUES (1, ?, ?, 'ap-test', 'observer', 'hostapd', '', 'legacy', "
                          "'02:00:00:00:00:05', 'phy0-ap1', 'connected', 'ft', 2412)", (self.now, self.now))
+            conn.execute("INSERT INTO logs (id, at, received, ap, source, service, message, mac) "
+                         "VALUES (2, ?, ?, 'ap-test', 'mtls:ap-test', 'usteer', 'legacy', '02:00:00:00:00:05')",
+                         (self.now, self.now))
         monitor.initialize()
         monitor.store_received([self.sample("New name")])
         monitor.initialize()
+        with monitor.database() as conn:
+            self.assertIsNone(conn.execute("SELECT usteer_site FROM logs WHERE id = 2").fetchone()[0])
         legacy, = monitor.find_logs({}, True)
         self.assertEqual((legacy["message"], legacy["freq"], legacy["ssid"]), ("legacy", 2412, None))
 

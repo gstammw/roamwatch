@@ -59,4 +59,7 @@ if ! "$service" running; then
     printf '%s\n' 'The telemetry service did not start. Check logread on the AP.' >&2
     exit 1
 fi
-printf '%s: telemetry service running, sending to %s:%s/TCP every %ss\n' "$(uname -n)" "$target" "$port" "$interval"
+# The approved UCI destination is for legacy transport. TLS policy and
+# credentials belong to the administrator and are independent of deployment.
+printf '%s: telemetry service running (interval %ss, approved legacy collector %s:%s/TCP)\n' \
+    "$(uname -n)" "$interval" "$target" "$port"

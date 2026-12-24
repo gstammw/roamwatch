@@ -13,3 +13,13 @@ The source archives and their SHA-256 checksums are in [sources](sources). The D
 The local ubus compatibility patch and usteer station-age patch follow the upstream terms of their affected files. An optional local MAC-vendor index can be generated from the IEEE Registration Authority data. [Vendor guide](data/README.md)
 
 The two patched upstream files include the modification date. The exact upstream source tarballs, patches and instructions in the observer Dockerfile accompany the release source. When redistributing the resulting images, make the corresponding sources available with the binaries under their applicable terms. The separately deployed AP agent carries the RoamWatch Required Notice and license URL in its source headers.
+
+The optional AP TLS receiver uses the Alpine py3-cryptography package
+(cryptography, Apache-2.0 OR BSD-3-Clause). See https://cryptography.io/en/latest/
+and the [BSD license](licenses/cryptography-BSD.txt) included in the monitor image.
+
+The private AP lab variant in openwrt/events stages the pinned usteer source
+in a separate SDK build directory. The OpenWrt packages feed lists usteer
+under GPL-2.0-only. Preserve upstream attribution and source obligations.
+This development checkout does not grant redistribution rights for a combined
+experimental binary. See docs/ap-events.md before any packaging outside the lab.

@@ -1,11 +1,13 @@
 #!/bin/sh
 # Required Notice: Copyright (c) 2026 Gunther Stammwitz
 # License: https://polyformproject.org/licenses/noncommercial/1.0.0
-# Push station metrics to the monitor using its management TCP endpoint.
+# Push station metrics over the administrator-selected telemetry transports.
 target=${1:-}
 port=${2:-5514}
 interval=${3:-8}
 mode=${4:-stations}
+tls_dir=/etc/roamwatch-tls
+tls_port=15516
 [ -n "$target" ] || { echo "Usage: $0 COLLECTOR_IP [PORT] [INTERVAL] [--inventory-only]" >&2; exit 2; }
 case "$interval" in ''|*[!0-9]*) echo "Invalid interval: $interval" >&2; exit 2;; esac
 case "$mode" in
@@ -22,7 +24,15 @@ command -v hostapd_cli >/dev/null && has_cli=1
 ap=$(uci -q get 'system.@system[0].log_hostname')
 [ -n "$ap" ] || ap=$(uname -n)
 payload=$(mktemp) || exit 1
-trap 'rm -f "$payload"' 0
+legacy_sender=
+tls_sender=
+watchdog=
+stop_senders() {
+    for pid in "$watchdog" "$legacy_sender" "$tls_sender"; do
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    done
+}
+trap 'stop_senders; rm -f "$payload"' 0
 trap 'exit 0' INT TERM
 
 agent_version=
@@ -33,6 +43,60 @@ if [ "$mode" = stations ] && [ "$interval" -gt 0 ] && command -v sha256sum >/dev
         agent_version=${agent_version%% *}
     fi
 fi
+
+private_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%g:%a:%h' "$1" 2>/dev/null)" in
+        0:0:400:1|0:0:600:1) return 0 ;;
+    esac
+    return 1
+}
+
+select_transport() {
+    transport=legacy
+    address=
+    mode_file=$tls_dir/telemetry.mode
+    required=$tls_dir/telemetry.required
+    if [ -e "$tls_dir" ] || [ -L "$tls_dir" ]; then
+        [ -d "$tls_dir" ] && [ ! -L "$tls_dir" ] &&
+            [ "$(stat -c '%u:%g:%a' "$tls_dir" 2>/dev/null)" = 0:0:700 ] || return 1
+    fi
+    if [ ! -e "$required" ] && [ ! -L "$required" ] &&
+        [ ! -e "$mode_file" ] && [ ! -L "$mode_file" ]; then
+        if [ "$mode" = stations ]; then
+            address=$(ip -4 route get "$target" 2>/dev/null | awk '
+                { for (i = 1; i < NF; i++) if ($i == "src" && $(i+1) ~ /^[0-9.]+$/) { print $(i+1); exit } }')
+        fi
+        return 0
+    fi
+    private_file "$required" && [ ! -s "$required" ] && private_file "$mode_file" || return 1
+    selection=$(LC_ALL=C awk '
+        NR != 1 || $0 !~ /^(shadow|secure_required) [0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ { exit 1 }
+        {
+            split($2, octets, "[.]")
+            for (i = 1; i <= 4; i++)
+                if (octets[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octets[i] > 255) exit 1
+            if (octets[1] == 0 || octets[1] == 127 || octets[1] >= 224) exit 1
+            print
+        }
+        END { if (NR != 1) exit 1 }
+    ' "$mode_file") || return 1
+    [ "$(stat -c %s "$mode_file" 2>/dev/null)" = "$((${#selection} + 1))" ] || return 1
+    address=${selection#* }
+    local_addresses=$(ip -4 addr show 2>/dev/null) || return 1
+    printf '%s\n' "$local_addresses" | awk -v address="$address" '
+        $1 ~ /^[0-9]+:$/ { loopback = ($2 == "lo:" || /[<,]LOOPBACK[,>]/) }
+        $1 == "inet" {
+            split($2, fields, "/")
+            if (fields[1] == address) {
+                count++
+                if (!loopback && $0 !~ /[[:space:]](scope host|tentative|dadfailed)([[:space:]]|$)/) usable++
+            }
+        }
+        END { exit !(count == 1 && usable == 1) }
+    ' || return 1
+    transport=${selection%% *}
+}
 
 ap_width() {
     width=$(iw dev "$1" info 2>/dev/null | awk -v freq="$2" -v channel="$3" '
@@ -306,11 +370,11 @@ report_policy() (
 )
 
 last_policy=0
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+case "$boot_id" in *[!0-9a-f-]*) boot_id= ;; esac
 sample() {
     stamp=$(date '+%b %d %H:%M:%S')
     if [ "$mode" = stations ]; then
-        address=$(ip -4 route get "$target" 2>/dev/null | awk '
-            { for (i = 1; i < NF; i++) if ($i == "src" && $(i+1) ~ /^[0-9.]+$/) { print $(i+1); exit } }')
         if [ -n "$address" ] && [ -n "$agent_version" ]; then
             printf '<30>%s %s wifi-monitor-telemetry: {"kind":"agent","ip":"%s","version":"%s","period":"%s"}\n' \
                 "$stamp" "$ap" "$address" "$agent_version" "$interval"
@@ -335,6 +399,7 @@ sample() {
         json_add_string bss "$iface"
         json_add_string bssid "$bssid"
         json_add_string ssid "$ssid"
+        [ -z "$address" ] || json_add_string ap_ip "$address"
         if [ "$mode" = stations ]; then
             state=$(printf '%s' "$status" | jsonfilter -e '@.status')
             freq=$(printf '%s' "$status" | jsonfilter -e '@.freq')
@@ -345,7 +410,6 @@ sample() {
             json_add_string freq "$freq"
             json_add_string channel "$channel"
             json_add_string phy "$phy"
-            [ -z "$address" ] || json_add_string ap_ip "$address"
             if [ "$state" = ENABLED ] || [ -z "$state" ]; then
                 width=$(ap_width "$iface" "$freq" "$channel" "$op_class")
                 [ -z "$width" ] || json_add_string ap_width "$width"
@@ -367,12 +431,13 @@ sample() {
         [ "$mode" = stations ] || continue
         [ "$state" = ENABLED ] || [ -z "$state" ] || continue
         station_clients=$(ubus call "$object" get_clients 2>/dev/null) || station_clients=
-        stations=$(iw dev "$iface" station dump 2>/dev/null | LC_ALL=C awk -v prefix="$prefix" -v bssid="$bssid" '
+        stations=$(iw dev "$iface" station dump 2>/dev/null | LC_ALL=C awk -v prefix="$prefix" -v bssid="$bssid" -v frequency="$freq" -v boot="$boot_id" '
             function emit() {
                 if (mac ~ /^[0-9a-fA-F:]+$/ && length(mac) == 17)
-                    printf "%s{\"kind\":\"station\",\"bssid\":\"%s\",\"mac\":\"%s\",\"tx_rate\":%s,\"rx_rate\":%s,\"tx_bytes\":%s,\"rx_bytes\":%s,\"tx_width\":%s,\"rx_width\":%s,\"signal\":%s,\"tx_retries\":%s,\"tx_failed\":%s,\"tx_packets\":%s}\n",
+                    printf "%s{\"kind\":\"station\",\"bssid\":\"%s\",\"mac\":\"%s\",\"tx_rate\":%s,\"rx_rate\":%s,\"tx_bytes\":%s,\"rx_bytes\":%s,\"tx_width\":%s,\"rx_width\":%s,\"signal\":%s,\"tx_retries\":%s,\"tx_failed\":%s,\"tx_packets\":%s,\"inactive_ms\":%s,\"freq\":%s,\"boot_id\":\"%s\"}\n",
                         prefix, bssid, mac, tx_rate, rx_rate, tx_bytes, rx_bytes, tx_width, rx_width,
-                        signal, tx_retries, tx_failed, tx_packets
+                        signal, tx_retries, tx_failed, tx_packets, inactive_ms,
+                        (frequency ~ /^[1-9][0-9]*$/ ? frequency : "null"), boot
             }
             function width(    i, x, mcs, reserved_width) {
                 for (i = 5; i <= NF; i++) {
@@ -393,10 +458,11 @@ sample() {
                 emit()
                 mac = $2
                 tx_rate = rx_rate = tx_bytes = rx_bytes = tx_width = rx_width = "null"
-                signal = tx_retries = tx_failed = tx_packets = "null"
+                signal = tx_retries = tx_failed = tx_packets = inactive_ms = "null"
             }
             $1 == "tx" && $2 == "bytes:" && $3 ~ /^[0-9]+$/ { tx_bytes = $3 }
             $1 == "rx" && $2 == "bytes:" && $3 ~ /^[0-9]+$/ { rx_bytes = $3 }
+            $1 == "inactive" && $2 == "time:" && $3 ~ /^[0-9]+$/ { inactive_ms = $3 }
             $1 == "signal:" && $2 ~ /^-[0-9]+$/ { signal = $2 }
             $1 == "tx" && $2 == "retries:" && $3 ~ /^[0-9]+$/ { tx_retries = $3 }
             $1 == "tx" && $2 == "failed:" && $3 ~ /^[0-9]+$/ { tx_failed = $3 }
@@ -412,17 +478,57 @@ sample() {
     done
 }
 
+send_sample() {
+    if [ "$transport" != legacy ]; then
+        nc 127.0.0.1 "$tls_port" < "$payload" >/dev/null &
+        tls_sender=$!
+    fi
+    if [ "$transport" != secure_required ]; then
+        nc "$target" "$port" < "$payload" >/dev/null &
+        legacy_sender=$!
+    fi
+    (
+        sleep 6 &
+        timer=$!
+        trap 'kill "$timer" 2>/dev/null; exit 0' TERM
+        wait "$timer"
+        [ -z "$legacy_sender" ] || kill "$legacy_sender" 2>/dev/null
+        [ -z "$tls_sender" ] || kill "$tls_sender" 2>/dev/null
+    ) >/dev/null 2>&1 &
+    watchdog=$!
+    sent=0
+    tls_status=0
+    if [ -n "$legacy_sender" ]; then
+        wait "$legacy_sender" || sent=$?
+        legacy_sender=
+    fi
+    if [ -n "$tls_sender" ]; then
+        wait "$tls_sender" || tls_status=$?
+        tls_sender=
+    fi
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    watchdog=
+    if [ "$transport" = secure_required ]; then
+        sent=$tls_status
+    fi
+}
+
+config_blocked=0
 while :; do
+    if ! select_transport; then
+        if [ "$config_blocked" -eq 0 ]; then
+            printf '%s\n' 'Telemetry paused: check the TLS policy files and the local management IPv4 assignment.' >&2
+            config_blocked=1
+        fi
+        [ "$interval" -ne 0 ] || exit 1
+        sleep "$interval"
+        continue
+    fi
+    config_blocked=0
     sample > "$payload"
     if [ -s "$payload" ]; then
-        nc "$target" "$port" < "$payload" >/dev/null &
-        sender=$!
-        (sleep 6; kill "$sender" 2>/dev/null) &
-        watchdog=$!
-        sent=0
-        wait "$sender" || sent=$?
-        kill "$watchdog" 2>/dev/null
-        wait "$watchdog" 2>/dev/null
+        send_sample
         if [ "$interval" -eq 0 ]; then
             if [ "$mode" = --inventory-only ] && [ "$sent" -eq 0 ]; then
                 printf '%s: sent %s BSS mappings\n' "$ap" "$(wc -l < "$payload")"

@@ -1,0 +1,330 @@
+import base64
+import hashlib
+import http.client
+import json
+import secrets
+import sqlite3
+import tempfile
+import threading
+import time
+from contextlib import closing
+from email.message import Message
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+import monitor
+from browser_security import ASSERTION, SIGNING_CONTEXT, BrowserPolicy, Principal
+from clients import FritzBox
+from command_audit import AuditUnavailable, CommandAudit, record_disconnect_test
+
+
+def b64(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+class BrowserAuthorizationTests(TestCase):
+    def setUp(self):
+        self.key = Ed25519PrivateKey.generate()
+        self.node = "192.0.2.10#hostapd.wlan0"
+        self.foreign_node = "192.0.2.11#hostapd.wlan0"
+        self.snapshot = {"remote_info": {self.node: {"ssid": "Wi-Fi", "bssid": "02:00:00:00:00:10"},
+                                         self.foreign_node: {"ssid": "Wi-Fi", "bssid": "02:00:00:00:00:11"}}}
+        self.config = {
+            "mode": "proxy", "origin": "https://monitor.example", "issuer": "fixture",
+            "audience": "monitor", "proxy_peers": ["192.0.2.1"],
+            "keys": {"fixture": b64(self.key.public_key().public_bytes_raw())},
+            "aps": {"192.0.2.10": "one", "192.0.2.11": "two"},
+            "radios": {self.node: {"ssid": "Wi-Fi", "bssid": "02:00:00:00:00:10", "ess": "one-private"},
+                       self.foreign_node: {"ssid": "Wi-Fi", "bssid": "02:00:00:00:00:11", "ess": "two-private"}},
+            "grants": {"alice": [{"action": "station.read", "site": "one", "ess": "one-private"},
+                                 {"action": "disconnect", "site": "one", "ess": "one-private"}]},
+        }
+        self.policy = BrowserPolicy(self.config)
+        self.alice = Principal("alice", "fixture-session", "proxy")
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.audit = CommandAudit(self.directory / "audit.db", 1)
+        self.audit.initialize()
+
+    def assertion(self, **overrides):
+        now = int(time.time())
+        claims = {"iss": "fixture", "aud": "monitor", "sub": "alice", "sid": secrets.token_urlsafe(24),
+                  "jti": secrets.token_urlsafe(24), "iat": now, "exp": now + 20, "session_exp": now + 40,
+                  "mfa": True, "method": "GET", "target": "/api/session", "origin": "https://monitor.example",
+                  "sha256": hashlib.sha256(b"").hexdigest()} | overrides
+        payload = b64(json.dumps(claims).encode())
+        signature = self.key.sign(SIGNING_CONTEXT + f"fixture.{payload}".encode())
+        return f"fixture.{payload}.{b64(signature)}"
+
+    def verify(self, assertion, peer="192.0.2.1", extra=None, target="/api/session"):
+        headers = Message()
+        if assertion:
+            headers[ASSERTION] = assertion
+        for key, value in (extra or {}).items():
+            headers[key] = value
+        return self.policy.verify(headers, peer, "GET", target, b"admin:unused")[0]
+
+    def start_http(self):
+        self.config["proxy_peers"] = ["127.0.0.1"]
+        self.config["grants"]["bob"] = self.config["grants"]["alice"]
+        self.config["grants"]["viewer"] = [{"action": "view", "site": "*", "ess": "*"}]
+        self.enterContext(patch.object(monitor, "DB", str(self.directory / "monitor.db")))
+        monitor.initialize()
+        self.server = self.enterContext(monitor.ThreadingHTTPServer(("127.0.0.1", 0), monitor.WebHandler))
+        self.server.browser_policy = BrowserPolicy(self.config)
+        self.server.command_audit = self.audit
+        self.server.credentials = b"fixture:unused"
+        self.server.observer_enabled = True
+        self.server.aliases = {}
+        self.server.deployments = monitor.Deployments(True, 15, self.directory / "targets.json")
+        self.server.vendors = monitor.VendorLookup()
+        self.server.fritz = monitor.FritzInventory(self.directory / "fritz.json", 90)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.shutdown)
+
+    def http(self, method, target, *, body=None, signed_body=None, subject="alice", session="fixture-session-signed-ok",
+             headers=None):
+        digest = hashlib.sha256((signed_body if signed_body is not None else body or "").encode()).hexdigest()
+        token = self.assertion(sub=subject, sid=session, method=method, target=target, sha256=digest)
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)) as conn:
+            conn.request(method, target, body, {ASSERTION: token} | (headers or {}))
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+
+    def test_http_result_owner_and_view_data_boundary(self):
+        self.start_http()
+        scope = self.policy.station_scope(self.snapshot, self.node)
+        binding = {"scopes": [scope], "station": "02:00:00:00:01:01"}
+        self.audit.approve(self.alice, "station.read", [("fixture-id", binding, "browser_request")], "signed-id")
+        with monitor.database() as conn:
+            conn.execute("INSERT INTO station_queries (id, ap, iface, mac, created, result) VALUES (?, ?, ?, ?, ?, ?)",
+                         ("fixture-id", "192.0.2.10", "wlan0", binding["station"], time.time(), '{"fixture":true}'))
+        path = "/api/station-details?id=fixture-id"
+        self.assertEqual(self.http("GET", path), (200, {"fixture": True}))
+        self.assertEqual(self.http("GET", path, subject="bob")[0], 404)
+        status, overview = self.http("GET", "/api/status?clients=1", subject="viewer")
+        self.assertEqual(status, 200)
+        self.assertIsNone(overview["live"])
+        self.assertNotIn("client_macs", overview)
+        self.assertEqual(self.http("GET", "/api/logs", subject="viewer")[0], 403)
+        for path in ("/api/btm-dialogs", "/api/roam-diagnostics"):
+            self.assertEqual(self.http("GET", path, subject="viewer")[0], 403)
+
+    def test_available_targets_match_proxy_scope_and_action_rights(self):
+        mac = "02:00:00:00:ab:21"
+        seen = {self.node: {"connected": 1}}
+        cases = [("one", "one-private"), ("one", "guest"), ("two", "one-private"), ("two", "guest")]
+        nodes = []
+        for i, (site, ess) in enumerate(cases, 20):
+            ap, bssid = f"192.0.2.{i}", f"02:00:00:00:00:{i}"
+            node = ap + "#hostapd.wlan0"
+            nodes.append(node)
+            self.config["aps"][ap] = site
+            self.config["radios"][node] = dict(ssid="Wi-Fi", bssid=bssid, ess=ess)
+            nr = [bssid, "Wi-Fi", bssid.replace(":", "") + "00000000510107"]
+            self.snapshot["remote_info"][node] = dict(ssid="Wi-Fi", bssid=bssid, rrm_nr=nr)
+            seen[node] = {"signal": -54, "seen_ms": 50, "connected": 0}
+        self.snapshot.update(get_clients={mac: seen}, action_capabilities=["steer", "station.read"])
+        for user, rights in (("operator", ("station.read", "steer", "view")), ("reader", ("station.read", "view"))):
+            self.config["grants"][user] = [dict(action=a, site="*", ess="*") for a in rights]
+        self.start_http()
+        self.server.deployments.config.write_text(json.dumps({ip: "lab" for ip in self.config["aps"]}))
+        detail = "/api/station-details?" + urlencode(dict(mac=mac, node=self.node))
+
+        def check(subject, expected):
+            code, data = self.http("GET", detail, subject=subject)
+            self.assertEqual(code, 200)
+            self.assertEqual({r["node"] for r in data["candidates"] if r["eligible"]}, expected)
+            code, status = self.http("GET", "/api/status?clients=1", subject=subject)
+            self.assertEqual(code, 200)
+            self.assertEqual(status["live"]["clients"][0].get("roam_targets", 0), len(expected))
+            return data
+
+        monitor.observer_exchange(self.server.deployments, self.snapshot, time.monotonic_ns())
+        data = check("operator", {nodes[0]})
+        self.assertEqual(len(data["candidates"]), 4)
+        check("reader", set())
+        headers = {"Origin": self.config["origin"], "Content-Type": "application/json", "X-CSRF-Token": data["csrf"]}
+        with patch.object(self.server.deployments, "enqueue_station_query", return_value=(202, {"id": "test"})) as q:
+            for node in nodes[1:]:
+                body = json.dumps(dict(mac=mac, node=self.node, target=node))
+                self.assertEqual(self.http("POST", "/api/station-details", subject="operator",
+                                           headers=headers, body=body)[0], 403)
+            q.assert_not_called()
+        self.snapshot["remote_info"][nodes[0]]["bssid"] = "02:00:00:00:00:ff"
+        self.snapshot["remote_info"][nodes[0]]["rrm_nr"] = ["02:00:00:00:00:ff", "Wi-Fi", "0200000000ff00000000510107"]
+        monitor.observer_exchange(self.server.deployments, self.snapshot, time.monotonic_ns())
+        check("operator", set())
+
+        # Basic profiles have no per-radio enrollment. Only the explicit legacy profile permits actions.
+        headers = {"Authorization": "Basic " + base64.b64encode(self.server.credentials).decode()}
+        for mode, expected in (("basic-read", 0), ("legacy-actions", 4)):
+            self.server.browser_policy = BrowserPolicy({"mode": mode, "origin": self.config["origin"]})
+            for path in (detail, "/api/status?clients=1"):
+                with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)) as conn:
+                    conn.request("GET", path, headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    data = json.loads(response.read())
+                    count = (sum(r["eligible"] for r in data["candidates"]) if path == detail
+                             else data["live"]["clients"][0].get("roam_targets", 0))
+                    self.assertEqual(count, expected)
+
+    def test_scoped_station_freshness_uses_sample_age(self):
+        self.start_http()
+        mac = "02:00:00:00:01:01"
+        self.snapshot.update(get_clients={mac: {self.node: {"connected": 1}}},
+                             action_capabilities=["station.read"])
+        path = "/api/station-details?" + urlencode({"mac": mac, "node": self.node})
+        wall, sampled = int(time.time()), 100_000_000_000
+        with patch.object(time, "time", return_value=wall), patch.object(time, "monotonic_ns", return_value=sampled):
+            monitor.observer_exchange(self.server.deployments, self.snapshot, sampled)
+        for seconds, elapsed_ns, expected in (
+            (0, 0, 200), (15, 15_000_000_000, 200), (15, 15_000_000_001, 403),
+            (-80, 1_000_000_000, 403), (14, 16_000_000_000, 403),
+            (1, -1, 403), (80, 1_000_000_000, 403),
+        ):
+            with self.subTest(wall=seconds, monotonic_ns=elapsed_ns), \
+                    patch.object(time, "time", return_value=wall + seconds), \
+                    patch.object(time, "monotonic_ns", return_value=sampled + elapsed_ns):
+                self.assertEqual(self.http("GET", path)[0], expected)
+
+    def test_station_identity_requires_global_read(self):
+        mac = "02:00:00:00:01:01"
+        local = "192.0.2.10#hostapd.wlan1"
+        self.snapshot["action_capabilities"] = []
+        self.config["radios"][local] = dict(self.config["radios"][self.node], bssid="02:00:00:00:00:12")
+        self.snapshot["remote_info"][local] = {"ssid": "Wi-Fi", "bssid": "02:00:00:00:00:12"}
+        self.snapshot["get_clients"] = {mac: {
+            self.node: {"connected": 1}, local: {"signal": -62, "seen_ms": 100},
+            self.foreign_node: {"signal": -50, "seen_ms": 100}}}
+        for actor, site, ess in (("site", "one", "*"), ("ess", "*", "one-private"), ("global", "*", "*")):
+            self.config["grants"][actor] = [{"action": "station.read", "site": site, "ess": ess}]
+        self.start_http()
+        monitor.observer_exchange(self.server.deployments, self.snapshot, time.monotonic_ns())
+        path = "/api/station-details?" + urlencode({"mac": mac, "node": self.node})
+        foreign = "/api/station-details?" + urlencode({"mac": mac, "node": self.foreign_node})
+        router = FritzBox({"url": "https://two.example", "username": "fixture",
+                           "password_file": str(self.directory / "unused")})
+        identity = {"hostname": "fixture-site-two", "addresses": ["192.0.2.222"]}
+        for active in (True, False):
+            for filtered in (True, False):
+                router.allowed_ssids = {"Wi-Fi"} if filtered else set()
+                self.server.fritz.snapshots = {router: (time.monotonic(), {mac: dict(identity, active=active)})}
+                with self.subTest(active=active, filtered=filtered):
+                    code, data = self.http("GET", path, subject="global")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(data["identity"], dict(identity, last_known=not active))
+                for actor in ("alice", "site", "ess"):
+                    with self.subTest(active=active, filtered=filtered, actor=actor):
+                        with patch.object(self.server.fritz, "lookup", wraps=self.server.fritz.lookup) as lookup:
+                            code, data = self.http("GET", path, subject=actor)
+                            self.assertEqual(code, 200)
+                            self.assertEqual(data["identity"], {})
+                            self.assertEqual([(r["node"], r["signal"]) for r in data["candidates"]], [(local, -62)])
+                            self.assertEqual(self.http("GET", foreign, subject=actor)[0], 403)
+                            lookup.assert_not_called()
+
+    def test_http_body_csrf_and_audit_lock_before_queue_commit(self):
+        self.start_http()
+        mac = "02:00:00:00:01:01"
+        self.snapshot["get_clients"] = {mac: {self.node: {"connected": 1}}}
+        self.snapshot["action_capabilities"] = ["station.read"]
+        self.server.deployments.config.write_text('{"192.0.2.10":"Fixture"}')
+        monitor.observer_exchange(self.server.deployments, self.snapshot, time.monotonic_ns())
+        _, session = self.http("GET", "/api/session")
+        valid = {"Origin": "https://monitor.example", "X-CSRF-Token": session["csrf"], "Content-Type": "application/json"}
+        path = "/api/station-details"
+        body = json.dumps({"node": self.node, "mac": mac})
+        self.assertEqual(self.http("POST", path, body=body, headers=valid | {"Origin": "https://foreign.example"})[0], 403)
+        self.assertEqual(self.http("POST", path, body=body, headers=valid, session="different-fixture-session")[0], 403)
+        self.assertEqual(self.http("POST", path, body=body, signed_body="{}", headers=valid)[0], 403)
+        with sqlite3.connect(self.audit.path) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.http("POST", path, body=body, headers=valid)[0], 503)
+        with monitor.database() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM station_queries").fetchone()[0], 0)
+        code, result = self.http("POST", path, body=body, headers=valid)
+        self.assertEqual(code, 202)
+        self.assertEqual(self.audit.get(result["id"])["state"], "approved")
+
+    def test_scoped_rights_independent_and_same_ssid_different_ess(self):
+        scope = self.policy.station_scope(self.snapshot, self.node)
+        foreign = self.policy.station_scope(self.snapshot, self.foreign_node)
+        for action in ("view", "station.read", "steer", "deploy", "disconnect"):
+            self.assertEqual(self.policy.allows_scope(self.alice, action, scope, write=True),
+                             action in {"station.read", "disconnect"})
+            self.assertFalse(self.policy.allows_scope(self.alice, action, foreign, write=True))
+            self.assertFalse(self.policy.allowed(self.alice, action))
+        self.snapshot["remote_info"][self.node]["bssid"] = "02:00:00:00:00:11"
+        self.assertIsNone(self.policy.station_scope(self.snapshot, self.node))
+
+    def test_proxy_checks_signature_origin_context_session_mfa_and_replay(self):
+        token = self.assertion()
+        self.assertEqual(self.verify(token).actor, "alice")
+        self.assertIsNone(self.verify(token))
+        now = int(time.time())
+        cases = (self.assertion(mfa=False), self.assertion(sid=""), self.assertion(session_exp=now),
+                 self.assertion(exp=now), self.assertion(aud="foreign"), self.assertion(iss="wrong"),
+                 self.assertion(origin="https://other.example"), self.assertion(method="POST"),
+                 self.assertion(sha256=hashlib.sha256(b"{}").hexdigest()),
+                 self.assertion().rsplit(".", 1)[0] + "." + b64(b"0" * 64))
+        for bad in cases:
+            self.assertIsNone(self.verify(bad))
+        self.assertIsNone(self.verify(self.assertion(), target="/api/session?different=1"))
+        self.assertIsNone(self.verify(self.assertion(), peer="192.0.2.2"))
+        self.assertIsNone(self.verify(self.assertion(), extra={"X-Forwarded-User": "admin"}))
+        self.assertIsNone(self.verify(self.assertion(), extra={ASSERTION: self.assertion()}))
+        self.assertIsNone(self.verify(None, extra={"Authorization": "Basic " + b64(b"admin:unused")}))
+
+    def test_basic_migration_cannot_disconnect_or_claim_proxy_identity(self):
+        for mode, write in (("basic-read", False), ("legacy-actions", True)):
+            policy = BrowserPolicy({"mode": mode, "origin": "https://monitor.example"})
+            basic = Principal("shared-basic", "shared-basic", mode)
+            self.assertTrue(policy.allowed(basic, "view"))
+            for action in ("station.read", "steer", "deploy"):
+                self.assertEqual(policy.allowed(basic, action, write=True), write)
+            self.assertFalse(policy.allowed(basic, "disconnect", write=True))
+            self.assertFalse(policy.allowed(self.alice, "station.read"))
+
+    def test_durable_handoff_scoped_to_target_and_no_repeat_after_restart(self):
+        scope = self.policy.station_scope(self.snapshot, self.node)
+        mac = "02:00:00:00:01:01"
+        self.snapshot["get_clients"] = {mac: {self.node: {"connected": 1}}}
+        binding = {"scopes": [scope], "station": mac}
+        self.audit.approve(self.alice, "station.read", [("allowed", binding, "browser_request")], "signed-request")
+        self.assertEqual(self.audit.open_commands()[0]["state"], "approved")
+        job = {"id": "allowed", "ap": "192.0.2.10", "iface": "wlan0", "mac": mac}
+        with sqlite3.connect(self.audit.path) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertFalse(monitor.authorize_handoff(self.audit, self.policy, self.snapshot, job, "station.read"))
+        self.assertTrue(monitor.authorize_handoff(self.audit, self.policy, self.snapshot, job, "station.read"))
+        reopened = CommandAudit(self.audit.path, 1)
+        self.assertEqual(reopened.open_commands()[0]["state"], "handed_off")
+        self.assertFalse(monitor.authorize_handoff(reopened, self.policy, self.snapshot, job, "station.read"))
+        self.audit.approve(self.alice, "station.read", [("other", binding, "browser_request")], "other-request")
+        self.assertFalse(monitor.authorize_handoff(
+            reopened, self.policy, self.snapshot, job | {"id": "other", "ap": "192.0.2.11"}, "station.read"))
+        self.assertEqual(reopened.get("other")["state"], "blocked")
+
+    def test_audit_limit_atomicity_and_effectless_test(self):
+        scope = self.policy.station_scope(self.snapshot, self.node)
+        self.assertTrue(record_disconnect_test(self.audit, self.policy, self.alice, "fixture", scope, "request-one"))
+        self.assertEqual(self.audit.get("fixture")["effect"], "no_effect")
+        records = [json.loads(row) for row in self.audit.export()]
+        self.assertEqual([row["state"] for row in records], ["approved", "test_complete"])
+        self.assertNotIn("fixture-session", "\n".join(self.audit.export()))
+        with self.assertRaises(AuditUnavailable):
+            self.audit.approve(self.alice, "steer", [("first", scope, "fixture"),
+                                                  ("too-large", {"scope": "x" * 1024 * 1024}, "fixture")], "request-two")
+        self.assertIsNone(self.audit.get("first"))
+        self.assertIsNone(self.audit.get("too-large"))
+        with self.assertRaises(AuditUnavailable):
+            self.audit.approve(self.alice, "disconnect", [("replay", scope, "fixture")], "request-one")
+        self.assertIsNone(self.audit.get("replay"))

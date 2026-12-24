@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start a single configuration job for each new daemon lifetime.
+(/etc/init.d/usteer rw_apply) </dev/null &
+exec /sbin/usteerd

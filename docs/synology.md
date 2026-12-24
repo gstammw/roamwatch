@@ -4,13 +4,15 @@ Install **Container Manager** from DSM's Package Center. The commands below use 
 
 ## Test DSM while RoamWatch runs elsewhere
 
-Copy the source and `scripts/test-synology-isolated.sh` to a separate directory on the NAS. Run the test from that directory:
+Copy the complete source including `tests/observer-runtime.py` and `scripts/test-synology-isolated.sh` to a separate directory on the NAS. Run the test from that directory:
 
 ```sh
 sh scripts/test-synology-isolated.sh
 ```
 
 The test builds both images and uses temporary containers and a private bridge. On DSM installations without the Buildx plugin, it selects the classic Docker builder. It checks `ubus`, the observer snapshot, monitor authentication and TCP syslog through the relay. The test publishes zero host ports, uses fresh temporary data and requires zero changes to AP settings. The Docker host needs internet access to build the images. The test removes its containers and network when it exits. Use the cutover checks below to verify actual AP traffic over the management VLAN when migrating to DSM.
+
+The test also checks the observer credentials, private tmpfs mounts and allowed and denied ubus calls. It warns if a configured PID limit is absent or cannot be confirmed through the container cgroup. Verify the effective configuration in Container Manager. A raw Docker smoke test cannot confirm the DSM Compose parser or shared-folder ACLs.
 
 Docker may report `PIDs limit discarded` if the DSM kernel lacks an available PID cgroup controller. The smoke checks can pass on this host. Per-container process limits require a Docker host with the PID controller available.
 
@@ -40,13 +42,15 @@ For one Ethernet cable, configure the switch port to carry the regular LAN untag
 
 ## Configure and build
 
-Extract the source files on the NAS, including the Dockerfiles, `sources/` and `data/`. For a migration, copy your current `.env`, the contents of `config/` and, if you use the deployment feature, `deploy-ssh/`. The latter contains `id_ed25519` and `known_hosts`. For a new installation, copy `.env.example` to `.env` and generate separate values for `WEB_PASSWORD` and `OBSERVER_TOKEN` with `openssl rand -hex 24` and `openssl rand -hex 32`.
+Extract the source files on the NAS, including the Dockerfiles, `sources/` and `data/`. For a migration, copy your current `.env`, the contents of `config/` and, if you use the deployment feature, `deploy-ssh/`. The latter contains `id_ed25519` and `known_hosts`. Generate a random `WEB_PASSWORD` with `openssl rand -hex 24` on new installations. [Provision the private channel](observer-channel.md) using the matching monitor image on this NAS. Confirm numeric permissions and peer credentials in an isolated DSM test before migration.
 
 Set these values in `.env`, using your reserved management address for the observer IP and the actual AP addresses for the allowlist.
 
 ```dotenv
 MONITOR_WEB_LAN_IP=127.0.0.1
 MONITOR_WEB_PORT=8080
+ROAMWATCH_CHANNEL_KEYS=roamwatch-local-keys
+OBSERVER_ID=local
 OBSERVER_DOCKER_NETWORK=wlan-observer
 OBSERVER_IP=192.0.2.200
 OBSERVER_SYSLOG_PORT=5514
@@ -107,7 +111,7 @@ dc exec -T observer ubus call usteer remote_info
 
 Configure the [DSM HTTPS reverse proxy](https.md) and open its HTTPS URL. Check **Live clients** and **AP telemetry**. On an OpenWrt AP run `logger -t roamwatch 'Synology syslog test'` and look for the message under **Roaming and logs → All logs**. Test the observer address from an AP in VLAN 37. Linux macvlan isolates the host's parent interface from its child, so testing from DSM itself can fail even when the APs can reach the observer. [Docker macvlan documentation](https://docs.docker.com/engine/network/drivers/macvlan/).
 
-For web AP actions, re-enroll the APs and add `-f compose.deploy.yaml`. See [the upgrade guide](operations.md) and [HTTPS](https.md).
+For this candidate, keep web AP actions on the previously validated release until the [non-root SSH migration](operations.md#non-root-observer-candidate) has passed on DSM. Follow the [DSM staging checks](observer-ssh.md#synology-dsm) for shared-folder ACLs, mapped ownership, selection and rollback. See [the upgrade guide](operations.md) and [HTTPS](https.md).
 
 For a repeatable check of an already running installation, run this from the source checkout. Add the same optional Compose files and `--env-file` used to start the NAS stack. If the project has a name other than `roamwatch`, export `COMPOSE_PROJECT_NAME` with that name before running the check.
 

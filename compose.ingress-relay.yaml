@@ -1,0 +1,22 @@
+services:
+  monitor:
+    environment:
+      AP_TLS_MODE: relay
+      TLS_MAX_CONNECTIONS: ${TLS_MAX_CONNECTIONS:-32}
+    volumes:
+      - type: bind
+        source: "${ROAMWATCH_AP_TLS_DIR:?Set the private monitor TLS directory}"
+        target: /run/roamwatch-ap-tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - ingress-tls:/run/roamwatch-ingress
+  observer:
+    environment:
+      OBSERVER_TLS_PORT: ${OBSERVER_TLS_PORT:-15514}
+      OBSERVER_TLS_ALLOWED_SOURCES: "${OBSERVER_TLS_ALLOWED_SOURCES:?List allowed AP addresses}"
+      TLS_MAX_CONNECTIONS: ${TLS_MAX_CONNECTIONS:-32}
+    volumes:
+      - ingress-tls:/run/roamwatch-ingress:ro
+volumes:
+  ingress-tls:

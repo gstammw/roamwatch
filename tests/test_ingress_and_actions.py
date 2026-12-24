@@ -1,7 +1,6 @@
 import os
 import socket
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -50,10 +49,9 @@ class ActionTests(unittest.TestCase):
         }
         seen = {self.source: {"connected": 1}, self.target: {"connected": 0, "signal": -55, "seen_ms": 10}}
         self.snapshot = {"remote_info": info, "get_clients": {self.mac.upper(): seen}}
-        self.now = time.time()
 
     def test_steering_target_eligibility(self):
-        args = (self.snapshot, self.now, self.source, self.mac, self.target, self.now)
+        args = (self.snapshot, 0, self.source, self.mac, self.target)
         self.assertIsNotNone(deployments.steer_payload(*args))
         self.assertIsNotNone(deployments.steer_payload(*args, {self.target_bssid}))
         self.assertIsNone(deployments.steer_payload(*args, {"02:00:00:00:00:03"}))
@@ -62,5 +60,4 @@ class ActionTests(unittest.TestCase):
 
     def test_ambiguous_source_blocks_steering_even_across_case_variants(self):
         self.snapshot["get_clients"][self.mac] = {self.target: {"connected": 1}}
-        self.assertIsNone(deployments.steer_payload(self.snapshot, self.now, self.source,
-                                                  self.mac, self.target, self.now))
+        self.assertIsNone(deployments.steer_payload(self.snapshot, 0, self.source, self.mac, self.target))

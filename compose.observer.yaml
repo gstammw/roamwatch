@@ -1,7 +1,8 @@
 services:
   monitor:
     environment:
-      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
+      OBSERVER_CHANNEL: unix
+      OBSERVER_ID: ${OBSERVER_ID-local}
       SYSLOG_MODE: auto
       OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-0}
       OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
@@ -10,6 +11,8 @@ services:
 
     volumes:
       - syslog-relay:/run/roamwatch-relay
+      - observer-channel:/run/roamwatch-channel
+      - observer-keys:/run/roamwatch-keys:ro
 
   observer:
     build:
@@ -17,16 +20,25 @@ services:
       dockerfile: Dockerfile.observer
     restart: unless-stopped
     init: true
+    user: "10003:10003"
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     group_add: ["10001"]
+    read_only: true
+    tmpfs:
+      - /run/ubus:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
+      - /home/observer:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
+      - /tmp:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
     pids_limit: ${OBSERVER_PIDS_LIMIT:-176}
     mem_limit: ${OBSERVER_MEMORY_LIMIT:-256m}
     volumes:
       - syslog-relay:/run/roamwatch-relay:ro
+      - observer-channel:/run/roamwatch-channel:ro
+      - observer-keys:/run/roamwatch-keys:ro
     depends_on: [monitor]
     environment:
-      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?OBSERVER_TOKEN setzen}
+      OBSERVER_CHANNEL: unix
+      OBSERVER_ID: ${OBSERVER_ID-local}
       USTEER_INTERFACE: ${OBSERVER_INTERFACE:-management}
       USTEER_IPV6: ${USTEER_IPV6:-0}
       OBSERVER_INTERVAL: ${OBSERVER_INTERVAL:-3}
@@ -42,6 +54,10 @@ services:
 
 volumes:
   syslog-relay:
+  observer-channel:
+  observer-keys:
+    external: true
+    name: "${ROAMWATCH_CHANNEL_KEYS:?Provision a dedicated observer key volume}"
 
 networks:
   observer_net:

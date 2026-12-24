@@ -57,7 +57,10 @@ class RecoveryTests(unittest.TestCase):
             for command, data, expected in (
                 (approved, archive, 0),
                 (approved, b"x" + archive[1:], 64),
+                (approved, archive + b"x", 64),
+                (approved, archive[:-1], 64),
                 ("roamwatch-deploy 192.0.2.201 5514 8", archive, 64),
+                ("roamwatch-deploy 192.0.2.200 15516 8", archive, 64),
                 ("true", b"", 64),
             ):
                 with self.subTest(command=command, expected=expected):

@@ -11,7 +11,7 @@ tar -xf "$temp_dir/source.tar" -C "$context"
 cp .dockerignore "$context/.dockerignore"
 
 mkdir -p "$context/deploy-ssh"
-local_files=".env config/sites.json deploy-ssh/id_ed25519 data/ieee-vendors.json.gz sources/local-settings.json licenses/local-password.txt backup.zip"
+local_files=".env config/sites.json config/roam-diagnostics.json deploy-ssh/id_ed25519 data/ieee-vendors.json.gz sources/local-settings.json licenses/local-password.txt backup.zip"
 for path in $local_files; do
     printf '%s\n' 'synthetic local-only fixture' > "$context/$path"
 done
@@ -25,5 +25,17 @@ for path in $local_files; do
     fi
 done
 test -f "$temp_dir/export/context/monitor.py"
+test -f "$temp_dir/export/context/browser_security.py"
+test -f "$temp_dir/export/context/command_audit.py"
+test -f "$temp_dir/export/context/ap_ingress.py"
+test -f "$temp_dir/export/context/roam_events.py"
+test -f "$temp_dir/export/context/btm_dialogs.py"
+test -f "$temp_dir/export/context/roam_diagnostics.py"
+test -f "$temp_dir/export/context/wlan_probe.py"
+test -f "$temp_dir/export/context/wlan_results.py"
+test -f "$temp_dir/export/context/tls_relay.py"
+test -f "$temp_dir/export/context/observer_channel.py"
+test -f "$temp_dir/export/context/observer_actions.py"
+test -f "$temp_dir/export/context/observer-ubus-acl.json"
 test -f "$temp_dir/export/context/sources/SHA256SUMS"
 echo 'Docker context check passed with synthetic local files.'

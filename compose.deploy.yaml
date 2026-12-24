@@ -2,10 +2,18 @@ services:
   monitor:
     environment:
       TELEMETRY_DEPLOY: "1"
+      OBSERVER_ACTIONS: "${OBSERVER_ACTIONS-station.read,steer,deploy}"
   observer:
-    cap_add: [DAC_OVERRIDE]
     environment:
       TELEMETRY_DEPLOY: "1"
+      OBSERVER_ACTIONS: "${OBSERVER_ACTIONS-station.read,steer,deploy}"
+      TELEMETRY_COLLECTOR_IP: "${TELEMETRY_COLLECTOR_IP:-}"
+      TELEMETRY_COLLECTOR_PORT: "${TELEMETRY_COLLECTOR_PORT:-}"
       TELEMETRY_INTERVAL: ${TELEMETRY_INTERVAL:-8}
     volumes:
-      - "${ROAMWATCH_DEPLOY_SSH_DIR:-./deploy-ssh}:/run/deploy-ssh:ro"
+      - type: bind
+        source: "${ROAMWATCH_OBSERVER_SSH_DIR:?Set ROAMWATCH_OBSERVER_SSH_DIR to a staged runtime generation}"
+        target: /run/deploy-ssh
+        read_only: true
+        bind:
+          create_host_path: false

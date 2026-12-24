@@ -4,7 +4,7 @@ Use HTTPS for regular dashboard access, including on the LAN. Let Traefik, Caddy
 
 RoamWatch serves HTTP on port 8080 inside Docker. Basic Auth sends the same Base64-encoded credentials with authenticated requests, so the browser-facing connection needs TLS. Use a unique random password generated with `openssl rand -hex 24`. Basic Auth is suitable for a private dashboard with trusted administrators. It provides one shared account with full dashboard privileges. For named accounts, MFA or access logging, restrict access through a VPN or an identity-aware proxy in front of RoamWatch. Keep RoamWatch Basic Auth enabled and preserve the `Authorization` header to the monitor. [HTTP Basic authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication#basic_authentication_scheme)
 
-Keep the HTTP upstream on a trusted Docker network. The observer remains on the backend network and reports internally using a separate token. AP syslog and agent telemetry use their own TCP endpoint, separate from the HTTPS dashboard. Use an AP source allowlist and a trusted network for that traffic.
+Keep the HTTP upstream on a trusted Docker network. The observer reports over an [authenticated local socket](observer-channel.md). The monitor returns 404 for HTTP snapshot submissions on every interface. Keep the proxy exclusions during upgrades and rollback. AP syslog and agent telemetry use their own TCP endpoint, separate from the HTTPS dashboard. Use an AP source allowlist and a trusted network for that traffic.
 
 ## Existing Traefik or Caddy on the same host
 

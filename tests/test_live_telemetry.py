@@ -38,7 +38,8 @@ class LiveTelemetryTests(unittest.TestCase):
     def observer(self, *, received=None, seen=1000):
         data = {"remote_info": {NODE: {"bssid": BSSID, "freq": 5745, "ssid": "Example IoT", "noise": 0}},
                 "get_clients": {CLIENT: {NODE: {"connected": 1, "signal": 2**32 - 60, "seen_ms": seen}}}}
-        return monitor.observer_state(data, self.now if received is None else received, {AP_IP: "AP-Fixture"}, {})
+        stamp = self.now if received is None else received
+        return monitor.observer_state(data, stamp, {AP_IP: "AP-Fixture"}, {}, age=self.now - stamp)
 
     def test_direct_association_visible_without_usteer(self):
         monitor.store_received([

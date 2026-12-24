@@ -67,6 +67,9 @@ button.roam-shortcut:hover{background:#d5e9ff}
 .telemetry-scroll time{white-space:nowrap}
 .telemetry-scroll td{overflow-wrap:anywhere}
 .station-dialog dd{margin:0;overflow-wrap:anywhere}.station-dialog form{margin:0}
+#btm-history{margin-top:1rem}
+#btm-dialogs > details{margin:.65rem 0}
+#btm-dialogs ul{padding-left:1.2rem;overflow-wrap:anywhere}
 .roam-controls{margin-top:1rem;border-top:1px solid #a6b5c8;padding-top:.75rem}
 .roam-controls select{width:100%;min-width:0}
 .roam-controls .deploy-actions{margin:.45rem 0}
@@ -139,6 +142,7 @@ button.link,a.log-link{color:#9ac6fa} th,td{border-color:#38485e}.ft{color:#a8e7
   <a href="#logs" id="logs-link">Roaming and logs</a>
   <a href="#aps" id="aps-link">Access points</a>
   <a href="#statistics" id="statistics-link">Statistics</a>
+  <a href="#measurements" id="measurements-link">WLAN measurements</a>
   <a href="#telemetry" id="telemetry-link">AP telemetry</a>
 </nav>
 <p class="muted" id="source">Loading AP status…</p>
@@ -227,6 +231,13 @@ None — no individual pairwise cipher indicated.
     <ul id="stats-steering"></ul>
   </div>
 </section>
+<section id="measurements" aria-labelledby="measurements-title" hidden>
+  <div class="topline"><h2 id="measurements-title">WLAN measurements</h2>
+    <label id="measurement-picker" hidden>Session <select id="measurement-session"></select></label>
+  </div>
+  <p id="measurement-state" aria-live="polite"></p>
+  <div id="measurement-tracks"></div>
+</section>
 <section id="telemetry" aria-labelledby="deploy-title" hidden>
 <div class="topline"><h2 id="deploy-title">AP telemetry</h2><p class="muted" id="deploy-worker" role="status">Loading AP telemetry…</p></div>
 <div class="deploy-actions" id="deploy-controls" hidden>
@@ -254,7 +265,7 @@ None — no individual pairwise cipher indicated.
   <li>On the Docker host, open the monitor project directory. Check that you can sign in as <code>root</code> on the AP and that its verified SSH host key is in <code>~/.ssh/known_hosts</code>.</li>
   <li>Run the setup helper for a single AP, using its reachable SSH address and name.
     <pre><code>python3 prepare-ap-telemetry-deploy.py &lt;AP-SSH-IP&gt; &lt;AP-NAME&gt;</code></pre>
-    If the observer uses a different AP address, supply the AP's management device with <code>--interface</code>. For a batch, define sites and access points in <code>config/sites.json</code> using <code>config/sites.example.json</code> as a template.
+    For first-time enrollment without an existing key, add <code>--create-key</code>. If the observer uses a different AP address, supply the AP's management device with <code>--interface</code>. For a batch, define sites and access points in <code>config/sites.json</code> using <code>config/sites.example.json</code> as a template.
     <pre><code>python3 prepare-ap-telemetry-deploy.py --site &lt;SITE&gt;</code></pre>
     The helper registers a restricted key and approves the telemetry agent version and collector settings. Repeat enrollment when these settings or the agent change.
   </li>
@@ -263,7 +274,7 @@ None — no individual pairwise cipher indicated.
 python3 prepare-ap-telemetry-deploy.py &lt;MANAGEMENT-IP&gt; &lt;AP-NAME&gt; --jump &lt;REACHABLE-AP-IP&gt;</code></pre>
     Compare the fingerprint before saving a new host key. Use <code>--host-key-ip</code> if the verified key is stored under a different IP.
   </li>
-  <li>Once the AP is enrolled, select <strong>Deploy telemetry</strong> or use <strong>Deploy to all APs</strong> for the configured APs.</li>
+  <li>After enrollment, stage a new SSH generation with <code>scripts/stage-observer-ssh.py</code>, set <code>ROAMWATCH_OBSERVER_SSH_DIR</code> and recreate the observer. Check that the worker is ready, then select <strong>Deploy telemetry</strong> or use <strong>Deploy to all APs</strong> for the configured APs.</li>
 </ol>
 </details>
 </section>
@@ -283,6 +294,22 @@ python3 prepare-ap-telemetry-deploy.py &lt;MANAGEMENT-IP&gt; &lt;AP-NAME&gt; --j
 </div>
 <p class="muted" id="roam-state" role="status"></p>
 </div>
+<details id="diagnostic-history">
+<summary>Roaming diagnostics</summary>
+<p id="diagnostic-state" class="muted" role="status"></p>
+<div id="diagnostic-results"></div>
+</details>
+<details id="btm-history">
+<summary>802.11v dialog history</summary>
+<label>Initiator <select id="btm-initiator">
+    <option value="">All initiators</option><option value="manual">Manual</option>
+    <option value="usteer_policy">usteer policy</option><option value="usteer_query">usteer query reply</option>
+    <option value="usteer_band">usteer band steering</option><option value="unknown">Unknown</option>
+</select></label>
+<p id="btm-state" class="muted" role="status"></p>
+<ul id="btm-metrics" class="secondary"></ul>
+<div id="btm-dialogs"></div>
+</details>
 </dialog>
 <script>
 'use strict';
@@ -446,6 +473,100 @@ function stationField(title, value) {
     addText(fields, 'dt', title, 'muted');
     addText(fields, 'dd', value ?? 'Not reported');
 }
+function stationMeasurementCache(details) {
+    const title = '802.11k measurement cache';
+    const cache = details.measurement_cache;
+    const boundedInteger = (value, limit) => Number.isInteger(value) && value >= 0 && value <= limit;
+    if (!Object.hasOwn(details, 'measurement_cache')) {
+        const age = details.measurement_age;
+        if (boundedInteger(age, 86400)) {
+            stationField(title, 'Scope unknown · Legacy observer');
+            stationField('Newest cache update', age + ' s before query');
+        } else {
+            stationField(title, 'Unavailable');
+        }
+        return;
+    }
+
+    const states = {
+        unavailable: 'Unavailable',
+        empty: 'No cached entries',
+        invalid: 'Invalid cache data',
+        unbound: 'Association or interface context unavailable'
+    };
+    if (cache == null || typeof cache !== 'object' || Array.isArray(cache) ||
+        !Object.hasOwn(cache, 'state') || typeof cache.state !== 'string') {
+        stationField(title, states.invalid);
+        return;
+    }
+    if (Object.hasOwn(states, cache.state)) {
+        stationField(title, states[cache.state]);
+        return;
+    }
+
+    const scope = [
+        ['serving', 'Serving interface'],
+        ['other_local', 'Other local interfaces'],
+        ['remote_hint', 'Reported remote node hints'],
+        ['unknown', 'Unmapped']
+    ];
+    const countKeys = [...scope.map(([key]) => key), 'timing_uncertain', 'signal_uncertain'];
+    const validCounts = countKeys.every(key => Object.hasOwn(cache, key) && boundedInteger(cache[key], 512));
+    const total = validCounts ? scope.reduce((sum, [key]) => sum + cache[key], 0) : 0;
+    if (cache.state !== 'present' || Object.keys(cache).length !== countKeys.length + 2 ||
+        total === 0 || total > 512 || cache.timing_uncertain > total || cache.signal_uncertain > total ||
+        !Object.hasOwn(cache, 'newest_ms') || (cache.newest_ms !== null && !boundedInteger(cache.newest_ms, 86400000))) {
+        stationField(title, states.invalid);
+        return;
+    }
+
+    stationField(title, cache.serving === total ?
+        'Serving interface only · ' + total + (total === 1 ? ' entry' : ' entries') :
+        scope.map(([key, label]) => label + ' (' + cache[key] + ')').join(' · '));
+    stationField('Cache entry uncertainty', cache.timing_uncertain + ' timing uncertain · ' +
+        cache.signal_uncertain + ' signal uncertain');
+    stationField('Newest cache update', cache.newest_ms === null ? 'Age unavailable' : cache.newest_ms / 1000 + ' s before query');
+}
+function stationBtmCapability(details) {
+    const capability = details.btm_capability;
+    const status = capability?.hostapd;
+    const hostapdStates = {
+        advertised: ['Advertised'],
+        not_advertised: ['Not advertised', 'The client did not advertise 802.11v BSS transition support.'],
+        short: ['Unknown · Extended capabilities field is too short', 'The AP reported an incomplete 802.11v capability field.'],
+        missing: ['Unknown · Extended capabilities field is missing'],
+        invalid: ['Unknown · Extended capabilities field is invalid', 'The AP reported an invalid 802.11v capability field.'],
+        not_associated: ['Unknown · No station association reported', 'The AP did not report an association for this client.']
+    };
+    const legacy = details.btm === true ? 'Advertised · Legacy observer' :
+        details.btm === false ? 'Unknown · Legacy observer reported no confirmed support' : 'Unknown';
+    const [hostapd, blockReason] = Object.hasOwn(hostapdStates, status) ? hostapdStates[status] : [legacy];
+    const comparison = {agree:'Sources agree', different:'Sources differ', unknown:'Comparison unavailable'};
+    return {
+        hostapd,
+        usteer: capability?.usteer === true ? 'Set' : capability?.usteer === false ? 'Clear' : 'Unknown',
+        comparison: Object.hasOwn(comparison, capability?.comparison) ? comparison[capability.comparison] : comparison.unknown,
+        advertised: status === 'advertised' || details.btm === true,
+        blockReason: blockReason ?? (details.btm === false ? 'The observer did not confirm 802.11v BSS transition support.' : null)
+    };
+}
+function stationBtmCacheLabel(details) {
+    const cache = details.btm_cache;
+    if (cache == null) {
+        const response = details.btm_response;
+        return response ? 'Status code ' + response.code + ' · ' + response.age +
+            ' s before query · Cache timing unavailable' : 'No usable cached response reported';
+    }
+    if (cache.state === 'expired') return 'Cached response is over 24 hours old';
+    const timing = {
+        timing_unknown: 'Association timing unavailable',
+        boundary: 'Within 1 s of the reported association start',
+        older: 'Older than the reported association',
+        compatible: 'Fits the reported association timing'
+    };
+    if (!Object.hasOwn(timing, cache.state)) return 'No usable cached response reported';
+    return 'Status code ' + cache.code + ' · ' + cache.age_ms / 1000 + ' s before query · ' + timing[cache.state];
+}
 async function submitStationJob(payload, csrf) {
     const response = await fetch('/api/station-details', {
         method:'POST',
@@ -456,6 +577,363 @@ async function submitStationJob(payload, csrf) {
     if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
     return '/api/station-details?' + new URLSearchParams({id:result.id});
 }
+function renderBtmHistory(result, metricsNode, dialogsNode) {
+    const {metrics, dialogs} = result;
+    const {response, acceptance, target} = metrics;
+    const ratio = (value, total) => total ? value + '/' + total + ' (' + Math.round(100 * value / total) + '%)' : '0/0 (no samples)';
+    metricsNode.replaceChildren();
+    dialogsNode.replaceChildren();
+    addText(metricsNode, 'li', 'Observed responses per settled local acceptance (lower bound) · ' +
+        ratio(response.observed, response.total) + ' · ' + response.unknown + ' without an assigned response');
+    addText(metricsNode, 'li', 'Acceptance among known response statuses · ' +
+        ratio(acceptance.accepted, acceptance.total) + ' · ' + acceptance.unknown + ' unknown statuses');
+    addText(metricsNode, 'li', 'Candidate hits among accepted dialogs with a candidate list and observed move · ' +
+        ratio(target.hits, target.total) + ' · ' + target.unknown + ' unknown');
+    addText(metricsNode, 'li', 'Orphan responses · ' + metrics.orphan_responses +
+        ' · Ambiguous responses · ' + metrics.ambiguous_responses);
+    const initiators = {manual:'Manual', usteer_policy:'usteer policy', usteer_query:'usteer query reply',
+        usteer_band:'usteer band steering'};
+    const sendStates = {attempt:'Attempt observed', accepted:'Accepted locally', failed:'Local acceptance unconfirmed',
+        conflict:'Conflicting request evidence', unknown:'Request unavailable'};
+    const responses = {accepted:'Client accepted', rejected:'Client rejected', unknown_status:'Unknown status',
+        orphan_response:'Orphan response', ambiguous_response:'Ambiguous response', query:'Client query',
+        not_expected:'Response not expected', unknown:'Response unknown', no_response_observed:'No response observed'};
+    const movements = {unknown:'Unknown', moved:'Authorization on another BSSID', independent:'Later authorization after rejection',
+        source_observed:'Source BSSID observed at window end', ambiguous:'Ambiguous authorization',
+        incomplete_history:'Association evidence exceeds retained analysis limit'};
+    const qualities = {unique_observed:'Unique among observed dialogs', unique_observed_gapped:'Unique observed match with sequence gap',
+        incomplete:'Incomplete evidence', token_collision:'Token reused within 15 s', conflict:'Conflicting evidence',
+        orphan_response:'No observed Request', ambiguous_response:'Competing evidence', query:'Query observed',
+        unverified_competitor:'Overlapping request with unknown on-air token', rpc_token_zero:'RPC token 0 · On-air token unverified'};
+    const milliseconds = value => value == null ? 'Unknown' : (value / 1000).toFixed(1) + ' ms';
+    for (const dialog of dialogs) {
+        const card = addText(dialogsNode, 'details', '');
+        const responseLabel = responses[dialog.response] + (dialog.response_status == null ? '' : ' · status ' + dialog.response_status);
+        addText(card, 'summary', [formatDate(dialog.at_us / 1e6), initiators[dialog.initiator] ?? 'Unknown initiator',
+            'Token ' + dialog.token, responseLabel].join(' · '));
+        const values = addText(card, 'dl', '');
+        const line = (label, text) => {
+            addText(values, 'dt', label);
+            addText(values, 'dd', text ?? 'Unknown');
+        };
+        line('Source', [dialog.site, dialog.ap, dialog.source_bssid, dialog.boot].join(' · '));
+        line('Request', sendStates[dialog.send] + (dialog.generation ? ' · ' + dialog.generation : '') +
+            (dialog.pending ? ' · Evidence window open' : ''));
+        line('Candidates', dialog.candidates.map(item => item.bssid +
+            (item.preference == null ? '' : ' · preference ' + item.preference)).join(', ') || 'Unknown');
+        line('Client target', dialog.reported_target);
+        line('Authorized BSSID', dialog.authorized_target);
+        line('Movement', movements[dialog.movement]);
+        line('Candidate comparison', dialog.candidate_hit == null ? 'Unknown' : dialog.candidate_hit ? 'In candidate list' : 'Outside candidate list');
+        line('Client target comparison', dialog.reported_target_match == null ? 'Unknown' :
+            dialog.reported_target_match ? 'Matches authorization' : 'Differs from authorization');
+        line('Timing', 'Response ' + milliseconds(dialog.response_us) + ' · Authorization ' + milliseconds(dialog.movement_us) +
+            (dialog.movement_clock === 'monotonic' ? ' (same boot)' : dialog.movement_clock === 'wall_clock' ?
+                ' ± ' + milliseconds(dialog.movement_uncertainty_us) + ' (cross-AP clocks)' : ''));
+        line('Assignment', (qualities[dialog.quality] ?? 'Unknown') + ' · Partial capture · Revision ' + dialog.revision);
+        const sources = addText(card, 'details', '');
+        addText(sources, 'summary', 'Source events (' + dialog.sources.length + ')');
+        const list = addText(sources, 'ul', '');
+        for (const event of dialog.sources) {
+            addText(list, 'li', [event.kind, formatDate(event.sent_us / 1e6), event.ap, event.bssid,
+                event.stream + '/' + event.seq, event.uncertainty_us == null ? 'Clock uncertainty unknown' :
+                    'Clock uncertainty ± ' + milliseconds(event.uncertainty_us), event.possible_competitor ? 'Possible competing Query' : null,
+                event.consistent_query ? 'Consistent preceding Query' : null,
+                event.window_bound ? 'Response stream window boundary' : null,
+                event.received_us - event.sent_us > 5e6 ? 'Reported late' : null, event.digest].filter(Boolean).join(' · '));
+        }
+    }
+}
+
+function stationBtmHistory(mac, current, hidden) {
+    const history = field('btm-history');
+    const filter = field('btm-initiator');
+    const state = field('btm-state');
+    const metrics = field('btm-metrics');
+    const dialogs = field('btm-dialogs');
+    history.hidden = hidden;
+    history.open = false;
+    filter.value = '';
+    metrics.replaceChildren();
+    dialogs.replaceChildren();
+    state.textContent = '';
+    let revision = 0;
+    async function load() {
+        if (!history.open || hidden || !current()) return;
+        const request = ++revision;
+        const query = new URLSearchParams({mac});
+        if (filter.value) query.set('initiator', filter.value);
+        state.textContent = 'Reading dialog history…';
+        try {
+            const result = await get('/api/btm-dialogs?' + query);
+            if (!current() || request !== revision) return;
+            renderBtmHistory(result, metrics, dialogs);
+            state.textContent = result.dialog_count ?
+                'Showing ' + result.dialogs.length + ' of ' + result.dialog_count + ' retained entries.' :
+                'No authenticated 802.11v evidence in retained history.';
+        } catch (error) {
+            if (!current() || request !== revision) return;
+            metrics.replaceChildren();
+            dialogs.replaceChildren();
+            state.textContent = error.message;
+        }
+    }
+    history.ontoggle = load;
+    filter.onchange = load;
+}
+
+function renderRoamDiagnostics(scopes, output) {
+    const stickyStates = {unknown:'Unclear', clear:'Clear', sleeping:'No data activity', coverage:'Check coverage',
+        suspected:'Sticky client suspected', sustained:'Sustained sticky client evidence'};
+    const returnStates = {unknown:'Unclear', clear:'Below warning threshold', warning:'Repeated returns'};
+    const rules = {analysis_limit:'Evidence exceeds this detector’s analysis limit',
+        insufficient_measurements:'Insufficient independent measurements',
+        association_unknown:'Current authorization is unclear', overlapping_station_reports:'Overlapping station reports', known_exclusion:'Known maintenance, DFS or manual intervention',
+        measurement_gap:'Measurement gap', recovery_hysteresis:'Recovery held for the configured interval',
+        alternative_or_activity_lost:'Alternative or activity evidence lost', weak_active_with_alternative:'Weak serving signal with a usable alternative',
+        weak_fraction_below_threshold:'Weak measurements below threshold', no_data_activity:'No observed data activity',
+        activity_unknown:'Data activity unavailable', weak_without_qualified_alternative:'Weak signal with no qualifying alternative',
+        insufficient_authorization_sequence:'Insufficient confirmed authorizations', cycle_threshold_not_met:'Completed return threshold not reached',
+        completed_cycles_in_window:'Completed returns reached threshold within the warning window',
+        cycles_excluded_or_uncertain:'Returns had an intervention or incomplete evidence'};
+    const alternativeReasons = {no_candidate:'No candidate measurements were observed',
+        different_method:'Serving and candidate measurements use different methods',
+        missing_timing:'Serving and candidate measurements lack comparable timing',
+        insufficient_pairs:'Too few comparable measurement pairs or too short a measurement span',
+        thresholds:'Observed alternatives did not meet the signal or load thresholds'};
+    const coverageReasons = {unavailable:'Comparison unavailable', not_active_weak:'No active weak phase',
+        no_candidate:alternativeReasons.no_candidate, different_method:alternativeReasons.different_method,
+        missing_timing:alternativeReasons.missing_timing, unusable:'No usable candidate BSS',
+        high_load:'Candidate load exceeds the threshold', insufficient_pairs:'Too few comparable measurement pairs',
+        insufficient_span:'Comparable measurement span is too short', stale:'Candidate measurements are too old',
+        reset:'Candidate comparison restarted after an evidence boundary',
+        thresholds:'Comparable candidate measurements did not meet the signal thresholds',
+        qualified:'A comparable candidate met the signal thresholds'};
+    const coverageMethods = {iw_station:'iw station', probe_frame:'Probe frames', data_frame:'Data frames'};
+    const qualities = {partial_capture:'Capture may be incomplete.',
+        incomplete_history:'History is incomplete for this detector.'};
+    const btmStates = {none:'No BTM steering observed', linked:'Accepted request linked to authorization',
+        rejected:'Client rejected request', ambiguous:'BTM relationship unclear', failed:'Local BTM request failed'};
+    const clockLabels = {monotonic:'Monotonic clock', wall_clock:'Cross-AP clocks', other_boot:'AP restarted between observations'};
+    const exclusionLabels = {data_gap:'incomplete authorization or continuity evidence',
+        restart:'AP restart or event stream change', time_uncertainty:'uncertain timing',
+        manual:'manual intervention', dfs:'DFS', manual_btm:'manual BTM observed', btm_observed:'BTM observed',
+        btm_failed:'Local BTM request failed', btm_ambiguous:'BTM relationship unclear'};
+    const number = new Intl.NumberFormat('en', {minimumFractionDigits:2, maximumFractionDigits:6, useGrouping:false});
+    const percent = new Intl.NumberFormat('en', {style:'percent', maximumFractionDigits:1});
+    const seconds = value => value == null ? 'Unknown' : number.format(value / 1e6) + ' s';
+    const sample = row => row == null ? 'Unknown' : [formatDate(row.observed_us / 1e6), row.bssid,
+        row.iface ?? 'interface unknown',
+        row.signal + ' dBm', row.snr == null ? 'SNR unknown' : row.snr + ' dB SNR', row.method,
+        row.freq == null ? 'channel unknown' : row.freq + ' MHz',
+        row.load == null ? 'load unknown' : row.load + '% load',
+        row.retries == null ? 'retries unknown' : row.retries + ' retries'].join(' · ');
+    for (const scope of scopes) {
+        const {sticky, ping_pong: returns} = scope;
+        addText(output, 'h3', scope.site + ' / ' + scope.ess);
+        const stickyCard = addText(output, 'details', '');
+        addText(stickyCard, 'summary', 'Sticky client · ' + stickyStates[sticky.state]);
+        if (qualities[sticky.quality]) addText(stickyCard, 'p', qualities[sticky.quality]);
+        addText(stickyCard, 'p', rules[sticky.rule] + (sticky.bssid ? ' · ' + sticky.bssid : '') +
+            (sticky.duration_us == null ? '' : ' · ' + seconds(sticky.duration_us) + ' · ' +
+                sticky.weak + '/' + sticky.measurements.length + ' weak samples'));
+        const coverage = sticky.measurement_coverage;
+        const currentReason = Object.hasOwn(coverageReasons, coverage?.current) ? coverageReasons[coverage.current] : null;
+        if (sticky.state === 'coverage' && (!currentReason || coverage.current === 'unavailable') &&
+            alternativeReasons[sticky.alternative_reason]) {
+            addText(stickyCard, 'p', alternativeReasons[sticky.alternative_reason] + '.');
+        }
+        const t = sticky.thresholds;
+        if (t) {
+            const alternativeRule = t.pairs == null || t.pair_span == null ? '' :
+                ' Alternative requires ≥ ' + t.pairs + ' pairs across ' + t.pair_span +
+                ' s, median advantage ≥ ' + t.advantage + ' dB and median RSSI ≥ ' + t.candidate_rssi + ' dBm.';
+            addText(stickyCard, 'p', 'Serving rule requires ' + t.dwell + ' s, ≥ ' + t.measurements +
+                ' samples, ≥ ' + t.weak_percent + '% at ≤ ' + t.weak_rssi + ' dBm or ≤ ' + t.weak_snr +
+                ' dB SNR.' + alternativeRule);
+        }
+        if (coverage) {
+            addText(stickyCard, 'h4', 'Measurement coverage');
+            const method = Object.hasOwn(coverageMethods, coverage.method) ? coverageMethods[coverage.method] : null;
+            const frequency = Number.isInteger(coverage.freq) ? coverage.freq + ' MHz' : null;
+            const series = [method, frequency].filter(Boolean).join(' · ');
+            const window = 'In the retained analysis window for the selected station series at this site and ESS, ';
+            let history = 'Measurement coverage is unavailable for the retained analysis window.';
+            if (coverage.state === 'no_active_weak_phase' || (coverage.state === 'available' && coverage.phases === 0)) {
+                history = window + 'no active weak phase was observed.';
+            } else if (coverage.state === 'available' && Number.isInteger(coverage.phases) && coverage.phases > 0 &&
+                Number.isInteger(coverage.comparable_phases) && Number.isInteger(coverage.qualified_phases)) {
+                const {phases, comparable_phases: comparable, qualified_phases: qualified} = coverage;
+                history = window + comparable + ' of ' + phases + ' distinct active weak phases had a comparable candidate (' +
+                    percent.format(comparable / phases) + '). Of those, ' + qualified + ' met the signal thresholds.';
+            }
+            addText(stickyCard, 'p', (series ? series + '. ' : '') + history);
+            const {best_pairs: pairCount, span_us: span} = coverage;
+            const closest = [];
+            if (Number.isInteger(pairCount)) {
+                const pairLabel = pairCount === 0 ? 'comparable pairs' : pairCount === 1 ? 'pair' : 'pairs';
+                closest.push(pairCount + ' ' + pairLabel +
+                    (t?.pairs == null ? '' : ' (minimum ' + t.pairs + ')'));
+            }
+            if (Number.isInteger(span)) {
+                closest.push('span ' + seconds(span) +
+                    (t?.pair_span == null ? '' : ' (minimum ' + t.pair_span + ' s)'));
+            }
+            const closestLabel = pairCount === 0 && span == null ? ' ' : ' Best pair evidence · ';
+            addText(stickyCard, 'p', 'Current phase · ' + (currentReason ?? coverageReasons.unavailable) + '.' +
+                (closest.length ? closestLabel + closest.join(' · ') + '.' : ''));
+        }
+        renderStickyHistory(stickyCard, scope.sticky_history, seconds);
+        if (sticky.confidence === 'reduced') addText(stickyCard, 'p', 'Reduced confidence');
+        const readings = addText(stickyCard, 'ul', '');
+        for (const row of sticky.measurements) addText(readings, 'li', sample(row));
+        for (const option of sticky.alternatives) {
+            addText(stickyCard, 'h4', option.bssid + ' · ' + option.band + ' · ' + option.median_advantage +
+                ' dB median advantage · ' + option.median_signal + ' dBm median RSSI');
+            const pairs = addText(stickyCard, 'ul', '');
+            for (const pair of option.pairs) {
+                addText(pairs, 'li', 'Serving ' + sample(pair.serving) + ' | Candidate ' + sample(pair.candidate));
+            }
+        }
+        const returnCard = addText(output, 'details', '');
+        addText(returnCard, 'summary', 'Ping-pong · ' + returnStates[returns.state]);
+        if (qualities[returns.quality]) addText(returnCard, 'p', qualities[returns.quality]);
+        const r = returns.thresholds;
+        const counts = returns.rule === 'analysis_limit' ? 'Return count unavailable.' :
+            returns.spontaneous.fast + ' fast and ' + returns.spontaneous.slow +
+                ' slow returns without observed steering in ' + r.warning_window + ' s.';
+        addText(returnCard, 'p', rules[returns.rule] + '. ' + counts + ' Warning at ' +
+            r.warning_cycles + ' cycles. Fast up to ' + r.fast + ' s, slow over ' + r.fast + ' s and up to ' + r.slow + ' s.');
+        if (returns.uncertain_steering_cycles) {
+            addText(returnCard, 'p', 'Returns with uncertain steering in this window ' + returns.uncertain_steering_cycles);
+        }
+        for (const cycle of returns.cycles) {
+            const item = addText(returnCard, 'details', '');
+            const timing = cycle.kind === 'unknown' ? 'Time class unknown' : cycle.kind + ' · ' + seconds(cycle.dwell_us);
+            addText(item, 'summary', cycle.bssids.join(' → ') + ' · ' + timing);
+            addText(item, 'p', formatDate(cycle.at_us / 1e6) + ' · ' +
+                (clockLabels[cycle.clock] ?? 'Clock source unknown') +
+                (cycle.same_ap ? ' · Same AP' : ' · Different APs') +
+                ' · ' + cycle.bands.map(value => value ?? 'unknown band').join(' / '));
+            if (cycle.uncertainty_us == null) {
+                addText(item, 'p', 'No usable clock error bound for the time on B.');
+            } else {
+                const lower = seconds(cycle.dwell_us - cycle.uncertainty_us);
+                const upper = seconds(cycle.dwell_us + cycle.uncertainty_us);
+                const dwell = cycle.uncertainty_us ? lower + ' to ' + upper : seconds(cycle.dwell_us);
+                addText(item, 'p', 'Time on B ' + dwell + (cycle.kind === 'unknown' ?
+                    ' · Plausible interval crosses a timing boundary.' : ''));
+            }
+            addText(item, 'p', 'FT on the two transitions ' + cycle.ft.map(value => value == null ? 'unknown' :
+                value ? 'observed' : 'absent').join(' / ') + (cycle.exclusions.length ?
+                    ' · Excluded from counts of returns without observed steering (' +
+                        cycle.exclusions.map(value => exclusionLabels[value] ?? value.replaceAll('_', ' ')).join(', ') + ')' : ''));
+            if (cycle.btm?.length) {
+                const btm = addText(item, 'ul', '');
+                cycle.btm.forEach((entry, index) => {
+                    const direction = cycle.bssids[index] + ' → ' + cycle.bssids[index + 1];
+                    const targets = entry.state === 'none' ? '' :
+                        ' · Requested target ' + (entry.requested_target ?? 'unknown') +
+                        ' · Reported target ' + (entry.reported_target ?? 'unknown') +
+                        ' · Authorized target ' + (entry.authorized_target ?? 'unknown') +
+                        ' · Client status ' + (entry.status ?? 'unknown');
+                    addText(btm, 'li', direction + ' · ' + (btmStates[entry.state] ?? 'BTM state unknown') + targets);
+                });
+            }
+            addText(item, 'p', 'RSSI change across the two transitions ' + cycle.signal_change_db.map(value =>
+                value == null ? 'unknown' : value + ' dB').join(' / '));
+            const list = addText(item, 'ul', '');
+            const labels = ['Before departure from A', 'After arrival on B', 'Before departure from B', 'After return on A'];
+            const missing = {no_sample:'No matching radio sample', outside_bounds:'Sample outside confirmed time bounds',
+                association_unknown:'Association unclear', unbounded_time:'Clock error bound missing'};
+            for (let i = 0; i < labels.length; i++) {
+                const state = cycle.measurement_states?.[i];
+                const value = cycle.measurements[i] == null && Object.hasOwn(missing, state) ?
+                    missing[state] : sample(cycle.measurements[i]);
+                addText(list, 'li', labels[i] + ' · ' + value);
+            }
+        }
+    }
+}
+
+function renderStickyHistory(card, history, seconds) {
+    if (!history) return;
+    const stateLabels = {no_pattern:'No qualifying signal improvement', single:'Isolated signal improvement',
+        repeated:'Repeated signal improvement after weak service'};
+    const methods = {iw_station:'iw station (approximate observation timing)', data_frame:'Data frames'};
+    const reasons = {association_unknown:'Unclear association', timing:'Uncertain timing', fast_return:'Fast return or short stay',
+        intervention:'Observed intervention', insufficient_samples:'Too few eligible samples',
+        incompatible_radio:'Incomparable measurements', activity:'Unconfirmed data activity', gap:'Evidence gap'};
+    const window = Number.isInteger(history.window_s) && history.window_s > 0 ?
+        ' · Up to ' + (history.window_s % 60 === 0 ? history.window_s / 60 + ' min' : history.window_s + ' s') +
+            ' of retained history' : '';
+    addText(card, 'h4', 'Retrospective roaming evidence');
+    if (history.rule === 'analysis_limit') {
+        addText(card, 'p', 'Evidence exceeds the retrospective analysis limit' + window + '.');
+        return;
+    }
+    const assessed = Object.hasOwn(stateLabels, history.state);
+    const status = assessed ? stateLabels[history.state] : 'Insufficient evidence to assess past switches';
+    addText(card, 'p', status + window + '.');
+    if (assessed && Number.isInteger(history.assessed) && Number.isInteger(history.improved)) {
+        addText(card, 'p', history.improved + ' of ' + history.assessed + ' assessed switches met the improvement thresholds.' +
+            (history.state === 'repeated' && Number.isInteger(history.repeated_count) ?
+                ' The largest matching group has ' + history.repeated_count + ' switches in the same BSSID direction with the same method and band.' : ''));
+    }
+    const exclusions = Object.entries(history.excluded ?? {}).filter(([, count]) => Number.isInteger(count) && count > 0);
+    if (exclusions.length) {
+        addText(card, 'p', 'Exclusion reasons · ' + exclusions.map(([reason, count]) =>
+            (Object.hasOwn(reasons, reason) ? reasons[reason] : 'Other') + ' (' + count + ')').join(' · '));
+    }
+    if (history.state !== 'single' && history.state !== 'repeated') return;
+    addText(card, 'p', 'This compares AP-received signal before and after each switch. Earlier target availability and client movement are undetermined.');
+    const examples = (Array.isArray(history.examples) ? history.examples : []).filter(example => example &&
+        Number.isSafeInteger(example.at_us) && typeof example.from_bssid === 'string' && typeof example.to_bssid === 'string' &&
+        [example.weak_span_us, example.before_dbm, example.after_dbm, example.gain_db].every(Number.isFinite));
+    if (examples.length) {
+        const list = addText(card, 'ul', '');
+        for (const example of examples) {
+            addText(list, 'li', [formatDate(example.at_us / 1e6), example.from_bssid + ' → ' + example.to_bssid,
+                'Weak span ' + seconds(example.weak_span_us), example.before_dbm + ' → ' + example.after_dbm + ' dBm',
+                'Gain ' + example.gain_db + ' dB', Object.hasOwn(methods, example.method) ? methods[example.method] : 'Unknown method'
+            ].join(' · '));
+        }
+    }
+}
+
+function stationRoamDiagnostics(mac, current, hidden) {
+    const panel = field('diagnostic-history');
+    const status = field('diagnostic-state');
+    const output = field('diagnostic-results');
+    panel.hidden = hidden;
+    panel.open = false;
+    output.replaceChildren();
+    status.textContent = '';
+    let revision = 0;
+    panel.ontoggle = async () => {
+        if (!panel.open || hidden || !current()) return;
+        const request = ++revision;
+        status.textContent = 'Reading roaming evidence…';
+        try {
+            const result = await get('/api/roam-diagnostics?' + new URLSearchParams({mac}));
+            if (!current() || request !== revision) return;
+            output.replaceChildren();
+            renderRoamDiagnostics(result.scopes, output);
+            status.textContent = result.scopes_truncated ?
+                'Only the first ' + result.scopes.length + ' site and ESS groups are shown. Check each detector for gaps.' :
+                result.quality === 'incomplete_history' ?
+                result.scopes.length ? 'Some detector histories are incomplete. See each result for its evidence status.' :
+                    'Evidence exceeds the analysis limit.' :
+                result.scopes.length ? 'Based on retained authenticated evidence. Capture may be incomplete.' :
+                    'No authenticated roaming evidence for this client.';
+        } catch (error) {
+            if (!current() || request !== revision) return;
+            output.replaceChildren();
+            status.textContent = error.message;
+        }
+    };
+}
+
 async function showStationDetails(client, {roamOnly = false} = {}) {
     const dialog = field('station-dialog');
     const request = ++stationRequest;
@@ -468,7 +946,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
     const candidateState = field('roam-candidates');
     const station = {mac:client.mac, node:client.observer_node ?? ''};
     const infoUrl = '/api/station-details?' + new URLSearchParams(station);
-    let info, btm, reading = true, sending = false, refreshing = false;
+    let info, btmCapability, reading = true, sending = false, refreshing = false;
     const showIdentity = identity => {
         field('station-name').textContent = [identity.hostname, client.mac, client.ap, client.ssid].filter(Boolean).join(' · ');
         const addressLine = field('station-addresses');
@@ -477,7 +955,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
         addressLine.hidden = !addressLine.textContent;
     };
     const updateActions = () => {
-        send.disabled = reading || sending || refreshing || !info?.can_steer || !select.value || btm === false;
+        send.disabled = reading || sending || refreshing || !info?.can_steer || !select.value || Boolean(btmCapability?.blockReason);
         refresh.disabled = sending || refreshing;
         select.disabled = sending;
     };
@@ -517,7 +995,7 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
             'Signal measured by each AP within the last ' + maxAge + ' seconds. The client decides whether to move.' :
             'No client sightings on other radios for this SSID within the last ' + maxAge + ' seconds.';
         if (!info.can_steer && info.steering_block_reason) candidateState.textContent += ' ' + info.steering_block_reason;
-        else if (btm === false) candidateState.textContent += ' This client has not advertised 802.11v BSS transition support.';
+        else if (btmCapability?.blockReason) candidateState.textContent += ' ' + btmCapability.blockReason;
         if (info.identity) showIdentity({...client, ...info.identity});
         updateActions();
     };
@@ -584,6 +1062,8 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
     const fields = field('station-fields');
     fields.replaceChildren();
     fields.hidden = roamOnly;
+    stationBtmHistory(client.mac, current, roamOnly);
+    stationRoamDiagnostics(client.mac, current, roamOnly);
     if (!roamOnly) stationField('AP channel width', client.ap_width == null ? null : client.ap_width + ' MHz');
     state.textContent = roamOnly ? 'Checking 802.11v support…' : 'Reading station details…';
     const opener = document.activeElement;
@@ -612,7 +1092,9 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
                 stationField('Pairwise cipher', client.wifi_security?.cipher);
                 stationField('802.11r negotiated AKM', ftAkm(akm));
             }
-            state.textContent = station.node ? 'Configure AP telemetry deployment for an on-demand query.' :
+            state.textContent = station.node ? (info.can_steer ?
+                'Station lookup disabled. The AP will check 802.11v support before sending.' :
+                'On-demand station lookup requires an authorized observer and enrolled AP.') :
                 'Station information comes from the AP agent. Roaming targets require a current usteer association.';
             return;
         }
@@ -629,10 +1111,11 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
             if (result.pending) continue;
             if (result.error) throw new Error(result.error);
             const details = result.details;
-            btm = details.btm;
+            btmCapability = stationBtmCapability(details);
             showCandidates(info);
             if (roamOnly) {
-                state.textContent = btm == null ? 'The AP will check 802.11v support before sending.' : '';
+                state.textContent = btmCapability.advertised || btmCapability.blockReason ? '' :
+                    'The AP will check 802.11v support before sending.';
                 return;
             }
             stationField('Wi-Fi generation', details.generation);
@@ -642,11 +1125,11 @@ async function showStationDetails(client, {roamOnly = false} = {}) {
             stationField('Protected management frames', details.pmf == null ? null : details.pmf ? 'Yes' : 'No');
             stationField('802.11r negotiated AKM', ftAkm(details.akm ?? akm));
             stationField('802.11k advertised', details.rrm?.join(' · ') || (details.rrm ? 'No listed measurements' : null));
-            stationField('802.11k report', details.measurement_age == null ? null : details.measurement_age + ' s before query');
-            stationField('802.11v BSS transition', btm == null ? null : btm ? 'Advertised' : 'Not advertised');
-            const response = details.btm_response;
-            stationField('802.11v last response', response ? (response.code === 0 ? 'Accepted' : 'Status ' + response.code) +
-                ' · ' + response.age + ' s before query' : null);
+            stationMeasurementCache(details);
+            stationField('802.11v BSS transition (hostapd)', btmCapability.hostapd);
+            stationField('802.11v capability flag (usteer)', btmCapability.usteer);
+            stationField('802.11v capability comparison', btmCapability.comparison);
+            stationField('802.11v cached response', stationBtmCacheLabel(details));
             state.textContent = details.source;
             return;
         }
@@ -781,7 +1264,7 @@ function showDeployments(status) {
     updateCount.hidden = updates === 0;
     updateCount.textContent = updates + (updates === 1 ? ' update available' : ' updates available');
     const all = field('deploy-all');
-    all.disabled = !ready || pending.length === 0;
+    all.disabled = !status.can_deploy_all || !ready || pending.length === 0;
     all.title = 'Install or update on APs that need it';
     all.onclick = () => {
         if (window.confirm('Install or update telemetry on ' + pending.length + ' access point(s)?')) {
@@ -859,7 +1342,7 @@ function showDeployments(status) {
         button.type = 'button';
         button.setAttribute('aria-label', button.textContent + ' to ' + ap.name);
         button.dataset.deployIp = ap.ip;
-        button.disabled = !ready || busy(ap);
+        button.disabled = !ap.can_deploy || !ready || busy(ap);
         button.onclick = () => deploy(ap.ip, ap.name, status.csrf);
         if (focusedAction === ap.ip) button.focus({preventScroll:true});
     }
@@ -1171,6 +1654,19 @@ function showPolicy(parent, policy) {
     }
     addText(details, 'pre', Object.keys(config).length ? JSON.stringify(config, null, 2) : 'No policy fields reported.');
 }
+function usteerCoverageLabel(radio) {
+    const labels = {
+        listed: 'Listed locally',
+        ssid_filter: 'Excluded by SSID filter',
+        conflict: 'Local list and SSID filter conflict',
+        not_listed: 'Absent from local list',
+        no_inventory: 'Local list unavailable',
+        stale: 'Runtime report stale',
+        no_policy: 'No runtime report',
+    };
+    const legacyReason = {managed:'listed', excluded:'ssid_filter'}[radio.usteer];
+    return labels[radio.usteer_reason] ?? labels[legacyReason] ?? 'Unknown';
+}
 function showTopology(aps) {
     const state = field('radio-state');
     const count = aps.reduce((total, ap) => total + ap.radios.length, 0);
@@ -1199,7 +1695,7 @@ function showTopology(aps) {
         table.setAttribute('aria-labelledby', heading.id);
         const header = table.createTHead().insertRow();
         for (const name of ['Radio / interface', 'SSID', 'BSSID', 'Band / frequency', 'Channel width', 'Wi-Fi generation',
-            'usteer participation', 'FT & AP Configuration']) {
+            'usteer coverage', 'FT & AP Configuration']) {
             addText(header, 'th', name).scope = 'col';
         }
         const cells = table.createTBody();
@@ -1213,7 +1709,7 @@ function showTopology(aps) {
             if (radio.noise != null) frequency.title = 'usteer noise floor: ' + radio.noise + ' dBm';
             addText(row, 'td', radio.ap_width == null ? '—' : radio.ap_width + ' MHz');
             addText(row, 'td', radio.generation);
-            addText(row, 'td', {managed:'Managed', excluded:'Excluded'}[radio.usteer] ?? 'Unknown');
+            addText(row, 'td', usteerCoverageLabel(radio));
             const ft = [radio.ft_akms?.join(', '), radio.mobility_domain ? 'MD ' + radio.mobility_domain : null,
                 radio.ft_iface, radio.pmf != null ? 'PMF ' + ['Disabled', 'Optional', 'Required'][radio.pmf] : null].filter(Boolean);
             addText(row, 'td', ft.join(' · ') || '—').title = 'Generated hostapd configuration';
@@ -1268,12 +1764,168 @@ async function refreshStatistics() {
         if (request === statisticsRequest) state.textContent = error.message;
     }
 }
+let measurementRequest = 0;
+const measurementNumber = new Intl.NumberFormat(undefined, {maximumFractionDigits: 3});
+const signedMeasurementNumber = new Intl.NumberFormat(undefined, {maximumFractionDigits: 3, signDisplay: 'exceptZero'});
+function measurementMs(value) {
+    return value == null ? '—' : measurementNumber.format(value) + ' ms';
+}
+function eventMarkerDelta(event) {
+    const delta = event.marker_delta_us;
+    if (!Array.isArray(delta) || delta.length !== 2 || !delta.every(Number.isSafeInteger) || delta[0] > delta[1]) return '';
+    return 'AP send vs WLAN marker ' + delta.map(value => signedMeasurementNumber.format(value) + ' µs').join(' to ');
+}
+function apClockQualityLabel(event) {
+    const quality = event.ap_clock_quality;
+    if (quality?.state === 'reported_bound' && Number.isSafeInteger(quality.bound_us) &&
+        quality.bound_us > 0 && quality.bound_us <= 86400000000) {
+        return 'AP UTC uncertainty: reported ±' + measurementNumber.format(quality.bound_us) + ' µs (advisory)';
+    }
+    if (quality?.state === 'context_only') return 'AP UTC uncertainty: unknown (context only)';
+    if (!quality && eventMarkerDelta(event)) return 'AP UTC uncertainty: legacy comparison';
+    return 'AP UTC uncertainty: unknown';
+}
+function showMeasurementEpisode(list, episode) {
+    const states = {
+        no_marker: 'No WLAN marker.',
+        incomplete: 'Incomplete probe coverage.',
+        clear: 'No missed usability deadlines observed.',
+        observed: 'Missed usability deadlines observed.'
+    };
+    const prefix = 'WLAN episode (−10 s to +15 s from marker) · ' + states[episode.state];
+    addText(list, 'li', episode.state === 'no_marker' ? prefix : prefix + ' · ' +
+        episode.bursts + ' runs · ' + episode.unbracketed + ' unbracketed');
+    const example = episode.example;
+    if (!example) return;
+    addText(list, 'li', 'Largest bracketed run by missed count · first to last send that missed its deadline ' +
+        [example.first_ms, example.last_ms].map(value => signedMeasurementNumber.format(value) + ' ms').join(' to ') +
+        ' from marker · ' + measurementMs(example.span_ms) + ' span of missed probes · ' +
+        measurementMs(example.gap_ms) + ' between surrounding usable sends · ' +
+        example.missed + ' missed, including ' + example.lost + ' lost and ' + example.late + ' late');
+}
+async function refreshMeasurements() {
+    const request = ++measurementRequest;
+    const picker = field('measurement-session');
+    const status = field('measurement-state');
+    const tracks = field('measurement-tracks');
+    tracks.replaceChildren();
+    status.textContent = 'Loading measurements…';
+    try {
+        const {sessions} = await get('/api/wlan-measurements');
+        if (request !== measurementRequest || selectedView !== 'measurements') return;
+        const previous = picker.value;
+        picker.replaceChildren();
+        for (const session of sessions) {
+            const option = addText(picker, 'option', formatDate(session.imported) + ' · ' + session.session.slice(0, 8));
+            option.value = session.session;
+        }
+        if (sessions.some(session => session.session === previous)) picker.value = previous;
+        field('measurement-picker').hidden = !sessions.length;
+        status.textContent = sessions.length ? '' : 'No imported sessions.';
+        if (!sessions.length) return;
+        const {selected: run} = await get('/api/wlan-measurements?session=' + picker.value);
+        if (request !== measurementRequest || selectedView !== 'measurements') return;
+        if (!run) {
+            status.textContent = 'This measurement session is no longer available.';
+            return;
+        }
+        const referenceStatus = {
+            missing: 'No wired reference report.',
+            disturbed: 'The wired reference path also showed disruption during its session.',
+            unaligned: 'The wired reference and WLAN clocks could not be aligned.',
+            incomplete: 'The wired reference could not confirm full coverage of the WLAN episode.',
+            available: 'The wired reference covered the episode without observed probe failures.'
+        };
+        status.textContent = referenceStatus[run.reference_status];
+        const events = Object.values(run.tracks ?? {}).flat();
+        const hasEventTiming = events.some(eventMarkerDelta);
+        if (run.track_window) {
+            const anchor = run.track_window.anchor === 'marker' ? 'WLAN marker' : 'WLAN start (no marker)';
+            const basis = run.track_window.client_calibrated
+                ? 'calibrated client UTC interval' : 'approximate client time (no valid calibration)';
+            addText(tracks, 'p', 'Time context only. Monitor receipt times within 60 s of the ' +
+                anchor + ' · ' + basis + '. ' + (hasEventTiming ? 'Monitor clock accuracy is unverified.' :
+                    'Monitor clock accuracy and AP clock alignment are unverified.'), 'muted');
+        } else if (run.tracks) {
+            addText(tracks, 'p', 'Time context only. Clock alignment and window basis are unknown.', 'muted');
+        } else {
+            addText(tracks, 'p', 'AP lookup requires a WLAN report with a station address.', 'muted');
+        }
+        if (run.tracks) {
+            const multiple = key => new Set(events.map(event => event[key]).filter(Boolean)).size > 1;
+            addText(tracks, 'p', multiple('site') || multiple('ess')
+                ? 'Events span multiple ESS or sites. The station address and time alone cannot identify the measured ESS.'
+                : 'Site and ESS describe the event source. The measured ESS is unverified.', 'muted');
+            if (hasEventTiming) addText(tracks, 'p',
+                'AP send-time bounds are advisory. Timing alone does not establish cause.', 'muted');
+            const relations = {
+                before: 'Before the example’s usable-send interval',
+                inside: 'Inside the example’s usable-send interval',
+                after: 'After the example’s usable-send interval',
+                uncertain: 'Position relative to the example’s usable-send interval is uncertain'
+            };
+            for (const [key, title] of [['usteer', 'usteer'], ['btm', 'BTM'], ['authorization', 'Authorization']]) {
+                addText(tracks, 'h3', title);
+                const list = addText(tracks, 'ul', '');
+                for (const event of run.tracks?.[key] ?? []) {
+                    const delta = eventMarkerDelta(event);
+                    addText(list, 'li', [event.ap, 'Site ' + (event.site || '(unknown)'),
+                        'ESS ' + (event.ess || '(unknown)'), event.event, event.capture,
+                        apClockQualityLabel(event), 'monitor receipt ' + formatDate(event.received_utc_ms / 1000), delta,
+                        delta && relations[event.probe_relation]].filter(Boolean).join(' · '));
+                }
+                if (!list.children.length) addText(list, 'li', 'No evidence in the receipt-time window.');
+            }
+        }
+        addText(tracks, 'h3', 'Data path');
+        const clockStates = {
+            uncalibrated: 'No calibration',
+            clock_step: 'Clock step or suspend',
+            expired: 'Calibration expired',
+            anchor_gap: 'Clock anchor gap',
+            inconsistent: 'Inconsistent clock evidence',
+            no_marker: 'No marker'
+        };
+        for (const [key, role, result] of [['wlan', 'WLAN client', run.wlan], ['reference', 'Wired reference', run.reference]]) {
+            if (!result) continue;
+            const list = addText(tracks, 'ul', '');
+            const interval = result.marker?.utc_interval_ns;
+            const coverage = key === 'wlan'
+                ? (result.coverage_complete ? ' · Complete episode coverage' : ' · Incomplete episode coverage') : '';
+            addText(list, 'li', role + ' · ' + (result.profile === 'ft' ? 'FT' : 'Standard') + coverage +
+                ' · ' + result.clock_epochs + ' clock epoch(s) · stop ' + result.stop);
+            if (interval) addText(list, 'li', 'Marker UTC bounds ' + interval.map((ns, index) => new Date((index ? Math.ceil : Math.floor)(ns / 1e6)).toISOString()).join(' to '));
+            const quality = result.clock_quality;
+            if (quality) {
+                const anchor = result.marker ? 'marker' : 'start';
+                addText(list, 'li', 'Clock quality at ' + anchor + ' · ' + (quality.state === 'bounded'
+                    ? 'Bounded (error bound ' + quality.bound_ms + ' ms)' : clockStates[quality.state]));
+            }
+            if (key === 'wlan' && result.episode) showMeasurementEpisode(list, result.episode);
+            addText(list, 'li', 'Session-wide maxima · success gap ' + measurementMs(result.success_gap_ms) +
+                ' · failed probe span ' + measurementMs(result.failure_span_ms));
+            addText(list, 'li', 'RTT p50 / p95 / p99 ' + Object.values(result.rtt_ms).map(measurementMs).join(' / '));
+            addText(list, 'li', result.sent + ' sent · ' + result.skipped + ' skipped · ' + result.sent_late + ' sent after schedule' +
+                ' · ' + result.missed_useful + ' missed ' + result.useful_ms + ' ms usability deadline' +
+                ' · ' + result.lost + ' lost at ' + result.lost_ms + ' ms' +
+                (result.loss_ratio == null ? '' : ' (' + (result.loss_ratio * 100).toFixed(1) + '%)') +
+                ' · ' + result.censored + ' unresolved · ' + result.failure_streak + ' longest failure streak' +
+                ' · ' + result.reordered + ' reordered · ' + result.duplicates + ' duplicate replies');
+        }
+    } catch {
+        if (request !== measurementRequest || selectedView !== 'measurements') return;
+        picker.replaceChildren();
+        field('measurement-picker').hidden = true;
+        tracks.replaceChildren();
+        status.textContent = 'Could not load measurement data.';
+    }
+}
 function showView() {
     const [view, search = ''] = location.hash.slice(1).split('?', 2);
     const previousView = selectedView;
-    selectedView = ['logs', 'aps', 'statistics', 'telemetry'].includes(view) ? view : 'overview';
+    selectedView = ['logs', 'aps', 'statistics', 'telemetry', 'measurements'].includes(view) ? view : 'overview';
     const hasInventory = selectedView === 'overview' || selectedView === 'logs';
-    for (const page of ['overview', 'logs', 'aps', 'statistics', 'telemetry']) {
+    for (const page of ['overview', 'logs', 'aps', 'statistics', 'telemetry', 'measurements']) {
         field(page).hidden = page !== selectedView;
         if (page === selectedView) field(page + '-link').setAttribute('aria-current', 'page');
         else field(page + '-link').removeAttribute('aria-current');
@@ -1301,6 +1953,7 @@ function showView() {
     }
     if (selectedView === 'telemetry') refreshDeployments();
     if (selectedView === 'statistics') refreshStatistics();
+    if (selectedView === 'measurements') refreshMeasurements();
     if (hasInventory || selectedView === 'aps') refreshStatus();
     if (selectedView === 'logs') refreshLogs();
 }
@@ -1376,6 +2029,7 @@ filters.addEventListener('reset', () => {
     if (location.hash === '#logs') refreshLogs();
     else location.hash = '#logs';
 });
+field('measurement-session').addEventListener('change', refreshMeasurements);
 field('stats-hours').addEventListener('change', refreshStatistics);
 field('log-limit').addEventListener('change', refreshLogs);
 field('live-ap-filter').addEventListener('change', showLiveClients);

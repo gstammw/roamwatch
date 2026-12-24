@@ -1,7 +1,6 @@
 """Central OpenWrt syslog and usteer dashboard."""
 import argparse
 import base64
-import binascii
 import hashlib
 import hmac
 import ipaddress
@@ -13,16 +12,26 @@ import socketserver
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+import ap_ingress
+import btm_dialogs
+from browser_security import BrowserPolicy, Principal, unique_object
+from command_audit import AuditUnavailable, CommandAudit
+import observer_channel
+import roam_events
+import roam_diagnostics
+import wlan_probe
+import wlan_results
+from observer_actions import observer_supports, valid_action_capabilities
 from clients import METRIC_TTL, TELEMETRY, FritzInventory, StationMetrics, VendorLookup, canonical_mac, integer_text
-from deployments import (SIGHTING_MAX_AGE, STATION_TIMEOUT, Deployments, agent_reports, agent_version, connected_nodes,
-                         deployment_action, initialize_deployments, prune_actions, record_action, station_candidates,
+from deployments import (HOSTAPD_INTERFACE, SIGHTING_MAX_AGE, STATION_TIMEOUT, Deployments, agent_reports, agent_version, connected_nodes,
+                         deployment_action, initialize_deployments, prune_actions, read_observer, record_action, station_candidates,
                          steering_block_reason, target_association_observed)
 from roaming import ACK_PATTERN, KEY_PATTERN, ROAM_WINDOW, build_statistics, log_comment, steering_observations
 from syslog_server import BoundedRequests, LimitedSyslogServer, RELAY_SOCKET, local_relay
@@ -40,8 +49,8 @@ if min(RETENTION, STALE_SECONDS, ACTION_MAX_AGE) < 1:
     raise ValueError("RETENTION_DAYS, OBSERVER_STALE_SECONDS and OBSERVER_ACTION_MAX_AGE_SECONDS must be positive.")
 if MAX_LOG_ROWS < 1 or MAX_DB_MIB < 1:
     raise ValueError("SYSLOG_MAX_ROWS and SQLITE_MAX_MIB must be positive.")
-MAX_LOG_BYTES = 16384
-MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_LOG_BYTES = ap_ingress.MAX_FRAME
+MAX_SNAPSHOT_BYTES = observer_channel.MAX_SNAPSHOT
 MAC = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
 HOSTAP = re.compile(
     rf"^(?P<bss>\S+):\s+AP-STA-(?P<kind>CONNECTED|DISCONNECTED)\s+"
@@ -129,7 +138,7 @@ def initialize():
                 ap TEXT NOT NULL COLLATE NOCASE, source TEXT NOT NULL,
                 service TEXT NOT NULL, priority TEXT, message TEXT NOT NULL,
                 mac TEXT, bss TEXT, kind TEXT, auth TEXT, freq INTEGER,
-                ssid TEXT, bssid TEXT, ft_enabled INTEGER
+                ssid TEXT, bssid TEXT, ft_enabled INTEGER, usteer_site TEXT
             );
             CREATE INDEX IF NOT EXISTS logs_time ON logs(at);
             CREATE INDEX IF NOT EXISTS logs_received ON logs(received);
@@ -156,7 +165,9 @@ def initialize():
         """)
         # Old rows retain their stored frequency and have unknown SSID/BSSID/FT.
         for table, columns in (
-            ("logs", {"freq": "INTEGER", "ssid": "TEXT", "bssid": "TEXT", "ft_enabled": "INTEGER"}),
+            ("observer", {"sampled_ns": "INTEGER"}),
+            ("logs", {"freq": "INTEGER", "ssid": "TEXT", "bssid": "TEXT", "ft_enabled": "INTEGER",
+                      "usteer_site": "TEXT"}),
             ("radios", {"freq": "INTEGER", "seen": "REAL", "reported_at": "REAL"}),
         ):
             existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -165,6 +176,9 @@ def initialize():
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         conn.execute("CREATE INDEX IF NOT EXISTS logs_ssid ON logs(ssid, at) WHERE ssid IS NOT NULL")
         initialize_deployments(conn)
+        roam_events.initialize(conn)
+        btm_dialogs.initialize(conn)
+        roam_diagnostics.initialize(conn)
 
 
 def parse_log(line, source, received, import_ap=None, timezone=TIMEZONE):
@@ -217,8 +231,8 @@ INSERT_LOG = f"""
 """
 INSERT_LIVE_LOG = f"""
     WITH incoming ({LOG_COLUMNS}) AS (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))
-    INSERT INTO logs ({LOG_COLUMNS}, freq, ssid, bssid, ft_enabled)
-    SELECT incoming.*, radios.freq, radios.ssid, radios.bssid, radios.ft_enabled FROM incoming
+    INSERT INTO logs ({LOG_COLUMNS}, freq, ssid, bssid, ft_enabled, usteer_site)
+    SELECT incoming.*, radios.freq, radios.ssid, radios.bssid, radios.ft_enabled, ? FROM incoming
     LEFT JOIN radios ON radios.ap = incoming.ap AND radios.bss = incoming.bss
         AND radios.seen BETWEEN incoming.received - {METRIC_TTL} AND incoming.received
         AND radios.reported_at <= incoming.at
@@ -252,9 +266,12 @@ def trim_for_storage(conn):
     # Room for two maximum snapshots plus SQLite bookkeeping at normal budgets.
     reserve = min(budget // 4, (2 * MAX_SNAPSHOT_BYTES + 1024 * 1024) // page_size)
     used = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+    evicted = (roam_diagnostics.evict(conn) or roam_events.evict(conn) or btm_dialogs.evict(conn)) if used * 5 >= budget * 4 else 0
     if used <= budget - reserve:
-        return 0
-    return evict_old_logs(conn)
+        return evicted
+    if evicted:
+        used = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return evicted + (evict_old_logs(conn) if used > budget - reserve else 0)
 
 
 def evict_old_logs(conn):
@@ -268,13 +285,13 @@ def evict_old_logs(conn):
     """).rowcount
 
 
-def write_received(write, count, *, strict=False):
+def write_received(write, count, *, strict=False, analytics=False):
     """Apply a batch atomically. Once, reclaim old log pages and retry a full database."""
     for attempt in range(2):
         try:
             with database() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                evicted = trim_for_storage(conn)
+                evicted = trim_analytics(conn) if analytics else trim_for_storage(conn)
                 write(conn)
             if evicted:
                 record_storage(evicted=evicted)
@@ -285,7 +302,9 @@ def write_received(write, count, *, strict=False):
             if error.sqlite_errorcode == sqlite3.SQLITE_FULL and not attempt:
                 try:
                     with database() as conn:
-                        removed = evict_old_logs(conn)
+                        removed = (roam_diagnostics.evict(conn) or roam_events.evict(conn) or btm_dialogs.evict(conn))
+                        if not removed and not analytics:
+                            removed = evict_old_logs(conn)
                 except sqlite3.OperationalError as cleanup_error:
                     if not is_storage_error(cleanup_error):
                         raise
@@ -299,23 +318,45 @@ def write_received(write, count, *, strict=False):
             return False
 
 
-def store_received(rows):
+def trim_analytics(conn):
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    used = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return (roam_diagnostics.evict(conn) or roam_events.evict(conn) or btm_dialogs.evict(conn)) if used * page_size * 5 >= MAX_DB_MIB * 1024 * 1024 * 4 else 0
+
+
+def store_received(rows, *, with_context=False):
     logs = []
     changes = []
     agents = []
     policies = []
     association_akms = []
-    for row in rows:
+    events, samples, btm, diagnostics = [], [], [], []
+    for item in rows:
+        row, endpoint = item if with_context else (item, None)
         if row is None:
             continue
         if row[4] != TELEMETRY:
-            logs.append(row)
+            logs.append((row, endpoint))
             continue
         try:
             sample = json.loads(SERVICE.match(row[6])["body"])
         except (ValueError, RecursionError):
             continue
         if not isinstance(sample, dict):
+            continue
+        if sample.get("kind") in ("station", "diagnostic_sample"):
+            if diagnostic := roam_diagnostics.sample(sample, endpoint, round(row[0] * roam_events.SECOND),
+                                                      round(row[1] * roam_events.SECOND)):
+                diagnostics.append(diagnostic)
+            if sample["kind"] == "diagnostic_sample":
+                continue
+        if sample.get("kind") == "roam_event":
+            if endpoint and (event := roam_events.structured(sample, endpoint, round(row[1] * roam_events.SECOND))):
+                events.append(event)
+            continue
+        if sample.get("kind") == "btm_event":
+            if endpoint and (event := btm_dialogs.structured(sample, endpoint, round(row[1] * roam_events.SECOND))):
+                btm.append(event)
             continue
         if sample.get("kind") == "usteer_policy":
             if policy := normalize_policy(sample):
@@ -339,6 +380,8 @@ def store_received(rows):
         if kind in ("station", "station_link") and (mac := canonical_mac(sample.get("mac"))):
             if kind == "station":
                 METRICS.accept(bssid, mac, sample)
+                if history_sample := roam_events.radio_sample(row, sample, endpoint):
+                    samples.append(history_sample)
             else:
                 METRICS.accept_link(bssid, mac, sample)
                 seconds = sample.get("connected_seconds")
@@ -363,11 +406,29 @@ def store_received(rows):
                 METRICS.accept_bss(row[2], bss, bssid, ssid or None, dict(sample, received=row[1]))
     if logs:
         changes.append((INSERT_LIVE_LOG, logs))
+    inferred = []
     if changes or agents or policies or association_akms:
         def write(conn):
+            inferred.clear()
             for statement, batch in changes:
                 if statement == INSERT_LIVE_LOG:
-                    append_logs(conn, batch, statement)
+                    batch = batch[-MAX_LOG_ROWS:]
+                    # Bind usteer to the authenticated sender's site at receipt. Its text cannot prove an ESS.
+                    live_rows = []
+                    for row, endpoint in batch:
+                        site = endpoint.site if row[4] == "usteer" and endpoint and endpoint.trust == "mtls" else None
+                        live_rows.append((*row, site))
+                    append_logs(conn, live_rows, statement)
+                    if any(row[9] is not None for row, _ in batch):
+                        last_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        first_id = last_id - len(batch) + 1
+                        for identifier, bssid in conn.execute(
+                            "SELECT id, bssid FROM logs WHERE id BETWEEN ? AND ? AND kind IS NOT NULL ORDER BY id",
+                            (first_id, last_id),
+                        ):
+                            row, endpoint = batch[identifier - first_id]
+                            if event := roam_events.legacy_event(row, endpoint, identifier, bssid):
+                                inferred.append(event)
                 else:
                     conn.executemany(statement, batch)
             conn.executemany("""
@@ -383,37 +444,69 @@ def store_received(rows):
                 """, policies)
             conn.executemany("INSERT OR IGNORE INTO association_akm VALUES (?, ?, ?, ?, ?, ?)", association_akms)
 
-        write_received(write, sum(len(batch) for _, batch in changes) + len(agents) + len(policies) + len(association_akms))
+        if write_received(write, sum(len(batch) for _, batch in changes) + len(agents) + len(policies)
+                          + len(association_akms)):
+            events.extend(inferred)
+    for offset in range(0, max(len(events), len(samples), len(btm), len(diagnostics)), roam_events.BATCH_LIMIT):
+        end = offset + roam_events.BATCH_LIMIT
+        new_events, new_samples, new_btm = events[offset:end], samples[offset:end], btm[offset:end]
+
+        def write_history(conn):
+            roam_events.store(conn, new_events, new_samples)
+            roam_diagnostics.store(conn, diagnostics[offset:end])
+            stations = btm_dialogs.store(conn, new_btm) | btm_dialogs.relevant_clients(conn, new_events)
+            if new_btm:
+                stations |= btm_dialogs.trim(conn, max(item.received_us for item in new_btm))
+            btm_dialogs.refresh(conn, stations)
+
+        write_received(write_history, len(new_events) + len(new_samples) + len(new_btm) + len(diagnostics[offset:end]), analytics=True)
+
+
+def consume_frames(frames, source, registry, peer):
+    if registry is not None:
+        rows = registry.filter(frames, source, peer, parse_log, SERVICE, with_context=True)
+    else:
+        received = time.time()
+        rows = [parse_log(frame.decode("utf-8", errors="replace"), source, received)
+                for frame in frames if 0 < len(frame) <= MAX_LOG_BYTES]
+    if rows:
+        store_received(rows, with_context=registry is not None)
 
 
 class SyslogHandler(socketserver.BaseRequestHandler):
     def handle(self):
-        pending = b""
         source = self.client_address[0] if isinstance(self.client_address, tuple) else "observer"
-        self.request.settimeout(900)
         try:
-            while chunk := self.request.recv(8192):
-                pending += chunk
-                # OpenWrt sends newline or NUL terminated TCP messages.
-                frames = pending.replace(b"\0", b"\n").split(b"\n")
-                pending = frames.pop()
-                if len(pending) > MAX_LOG_BYTES:
-                    return
-                received = time.time()
-                messages = [
-                    parse_log(frame.decode("utf-8", errors="replace"), source, received)
-                    for frame in frames if 0 < len(frame) <= MAX_LOG_BYTES
-                ]
-                store_received(messages)
-        except (TimeoutError, ConnectionError):
-            pass
+            ap_ingress.receive_frames(self.request, source, consume_frames,
+                                      registry=getattr(self.server, "registry", None))
+        except (OSError, ValueError):
+            return
+
+
+def guard_ingress(registry):
+    # A missing overlay must never silently re-enable unrestricted plaintext.
+    with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS ingress_guard (id INTEGER PRIMARY KEY CHECK(id=1))")
+        if registry is not None:
+            conn.execute("INSERT OR IGNORE INTO ingress_guard VALUES (1)")
+        elif conn.execute("SELECT 1 FROM ingress_guard").fetchone():
+            raise ValueError("Restore the AP TLS overlay and inventory before starting")
+
+
+@contextmanager
+def ap_receivers():
+    with ap_ingress.listener(consume_frames) as registry:
+        guard_ingress(registry)
+        with syslog_receiver(registry):
+            yield registry
 
 
 def int_or_none(value):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def observer_state(snapshot, received, aliases, radio_names):
+def observer_state(snapshot, received, aliases, radio_names, *, age):
     nodes = {}
     for name, row in snapshot["remote_info"].items():
         if not isinstance(row, dict):
@@ -450,7 +543,7 @@ def observer_state(snapshot, received, aliases, radio_names):
         client["ambiguous"] = counts[client["mac"]] > 1
     relay = snapshot.get("syslog_relay")
     return {
-        "received": received, "stale": time.time() - received > STALE_SECONDS,
+        "received": received, "age_seconds": age, "stale": age > STALE_SECONDS,
         "syslog_relay": relay if relay in ("disabled", "reachable", "unreachable") else "unknown",
         "unique_clients": len(counts), "stale_after_seconds": STALE_SECONDS,
         "nodes": sorted(nodes.values(), key=lambda row: (row["ap"], row["radio"])),
@@ -462,7 +555,6 @@ def live_associations(observer, aliases):
     """Merge complete local association lists with the observer's current BSS view."""
     fresh_observer = observer is not None and not observer["stale"]
     direct = METRICS.associations()
-    now = time.time()
     nodes = {node["node"]: node for node in observer["nodes"]} if fresh_observer else {}
     reports = {}
     by_bssid = {}
@@ -472,8 +564,8 @@ def live_associations(observer, aliases):
     if fresh_observer:
         for client in observer["clients"]:
             age = client["seen_ms"]
-            signal = client["signal"] if age is not None and 0 <= age / 1000 <= STALE_SECONDS - (
-                max(0, now - observer["received"])) else None
+            signal = (client["signal"] if age is not None and
+                      0 <= age / 1000 <= STALE_SECONDS - observer["age_seconds"] else None)
             reports[client["mac"], client["node"]] = dict(client, source="usteer", signal=signal,
                                                          signal_source="usteer" if signal is not None else None,
                                                          observed_at=observer["received"], observer_node=client["node"])
@@ -541,7 +633,7 @@ def connection_health(observer, enabled):
 def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployments, targets):
     now = time.time()
     reports = {row["ap"]: row for row in conn.execute("SELECT * FROM telemetry_agents")}
-    available = deployments.observer_status(conn, now)[1] if deployments.enabled else None
+    available = deployments.observer_status(conn)[1] if deployments.enabled else None
     versions = {}
     if available:
         versions = dict(conn.execute("SELECT ap, version FROM telemetry_installs")) | agent_reports(conn, now)
@@ -587,6 +679,22 @@ def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployment
     return sorted(entries, key=lambda row: (row["name"].casefold(), row["ip"] or ""))
 
 
+def usteer_coverage(bssid, hostapd_ssid, policy):
+    if not policy:
+        return None, "no_policy"
+    if not policy["fresh"]:
+        return None, "stale"
+
+    inventory = policy.get("managed_bssids")
+    allowlist = policy["config"].get("ssid_list")
+    filtered = allowlist and hostapd_ssid and hostapd_ssid not in allowlist
+    if inventory is not None and bssid in inventory:
+        return (None, "conflict") if filtered else ("managed", "listed")
+    if filtered:
+        return "excluded", "ssid_filter"
+    return None, "no_inventory" if inventory is None else "not_listed"
+
+
 def wireless_topology(access_points, observer):
     groups, by_ip, by_name = {}, {}, {}
     for ap in access_points:
@@ -609,16 +717,8 @@ def wireless_topology(access_points, observer):
         if group is None:
             group = groups.setdefault(hostname, {"name": hostname, "ips": [], "radios": []})
         if bss["active"]:
-            policy = group.get("usteer")
-            membership = None
-            if policy and policy["fresh"]:
-                managed = policy.get("managed_bssids")
-                allowlist = policy["config"].get("ssid_list")
-                if managed is not None and bssid in managed:
-                    membership = "managed"
-                elif allowlist and bss["ssid"] and bss["ssid"] not in allowlist:
-                    membership = "excluded"
-            radio = dict(bss, usteer=membership, ssid=bss["ssid"] or node.get("ssid"),
+            membership, reason = usteer_coverage(bssid, bss["ssid"], group.get("usteer"))
+            radio = dict(bss, usteer=membership, usteer_reason=reason, ssid=bss["ssid"] or node.get("ssid"),
                          ssid_source="hostapd" if bss["ssid"] else node.get("ssid_source"),
                          noise=node.get("noise") if observer and not observer["stale"]
                          and bss["freq"] == node.get("freq") else None)
@@ -705,16 +805,15 @@ def policy_status(conn, access_points, now):
     access_points.sort(key=lambda row: (row["name"].casefold(), row["ip"] or ""))
 
 
-def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, include_clients=True, include_topology=False):
-    include_client_names = not include_clients and not include_topology
-    targets, _ = deployments.read_targets() if deployments.enabled else ({}, None)
+def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, include_clients=True,
+                  include_topology=False, include_client_names=True, can_offer_target=None):
+    include_client_names = include_client_names and not include_clients and not include_topology
+    targets, _ = deployments.read_targets() if deployments.actions else ({}, None)
     with database() as conn:
         logs = conn.execute(
             "SELECT ap, MAX(received) AS received, COUNT(*) AS logs FROM logs GROUP BY ap ORDER BY ap"
         ).fetchall()
-        snapshot = conn.execute(
-            "SELECT received, snapshot FROM observer WHERE id=1"
-        ).fetchone() if observer_enabled else None
+        snapshot, age = read_observer(conn) if observer_enabled else (None, None)
         radios = conn.execute("SELECT bssid, ap, ssid FROM radios").fetchall()
         historical_ssids = {row[0] for row in conn.execute("SELECT DISTINCT ssid FROM logs WHERE ssid IS NOT NULL")} \
             if include_client_names else set()
@@ -728,7 +827,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
                 if include_client_names:
                     known_macs.update(mac.lower() for mac in payload["get_clients"] if re.fullmatch(MAC, mac, re.I))
                 payload["get_clients"] = {}
-            observer = observer_state(payload, snapshot["received"], aliases, radio_names)
+            observer = observer_state(payload, snapshot["received"], aliases, radio_names, age=age)
         access_points = access_point_inventory(conn, logs, observer["nodes"] if observer else [],
                                                radio_names, aliases, deployments, targets)
         if include_topology:
@@ -741,8 +840,7 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
         ssids.update(node["ssid"] for node in observer["nodes"] if isinstance(node["ssid"], str) and node["ssid"])
     live = live_associations(observer, aliases) if include_clients else None
     if live:
-        now = time.time()
-        fresh = observer and not observer["stale"] and now - snapshot["received"] <= deployments.freshness
+        fresh = observer and not observer["stale"] and age <= deployments.freshness
         ssids.update(node["ssid"] for node in live["nodes"] if node["ssid"])
         enrichment = {}
         legacy_clients = observer["clients"] if observer else []
@@ -756,10 +854,14 @@ def read_overview(aliases, observer_enabled, fritz, vendors, deployments, *, inc
                                        wifi_security=METRICS.link(bssid, mac))
             client.update(enrichment[key])
             node = client.get("observer_node", client["node"])
-            if node and fresh and not client["ambiguous"] and not steering_block_reason(payload, node, mac, targets):
-                candidates = station_candidates(payload, snapshot["received"], node, mac, now,
+            if (node and fresh and deployments.steering_enabled and can_offer_target and not client["ambiguous"]
+                    and not steering_block_reason(payload, node, mac, targets)):
+                candidates = station_candidates(payload, age, node, mac,
                                                 allowed_bssids=deployments.allowed_bssids)
-                client["roam_targets"] = sum(candidate["nr"] is not None for candidate in candidates)
+                client["roam_targets"] = sum(
+                    1 for candidate in candidates if candidate["nr"] is not None
+                    and can_offer_target(payload, node, candidate["node"])
+                )
     status = {
         "aps": [dict(row) for row in logs],
         "access_points": access_points,
@@ -798,11 +900,11 @@ def deployment_overview(conn, aliases, deployments, observer_enabled):
     targets = status.get("targets", [])
     names = dict(conn.execute("SELECT bssid, ap FROM radios"))
     syslog = conn.execute("SELECT DISTINCT ap FROM logs").fetchall()
-    snapshot = conn.execute("SELECT received, snapshot FROM observer WHERE id=1").fetchone() if observer_enabled else None
+    snapshot, age = read_observer(conn) if observer_enabled else (None, None)
     observer = None
     if snapshot:
         payload = dict(json.loads(snapshot["snapshot"]), get_clients={})
-        observer = observer_state(payload, snapshot["received"], aliases, names)
+        observer = observer_state(payload, snapshot["received"], aliases, names, age=age)
     nodes = observer["nodes"] if observer else []
     status["health"] = connection_health(observer, observer_enabled)
     status["access_points"] = access_point_inventory(
@@ -845,7 +947,8 @@ def find_logs(query, events_only, aliases=None):
     clause = " WHERE " + " AND ".join(where) if where else ""
     with database() as conn:
         rows = conn.execute(
-            f"SELECT * FROM logs{clause} ORDER BY at DESC, id DESC LIMIT ?", (*values, limit)
+            f"SELECT id, {LOG_COLUMNS}, freq, ssid, bssid, ft_enabled FROM logs{clause} "
+            "ORDER BY at DESC, id DESC LIMIT ?", (*values, limit)
         ).fetchall()
     return [dict(row, comment=log_comment(row)) for row in rows]
 
@@ -883,6 +986,9 @@ def read_statistics(hours, aliases=None):
     return dict(build_statistics(rows, since=since), steering_observations=observations)
 
 
+DEFAULT_BROWSER_POLICY = BrowserPolicy()
+
+
 class WebHandler(BaseHTTPRequestHandler):
     server_version = "RoamWatch"
 
@@ -891,20 +997,70 @@ class WebHandler(BaseHTTPRequestHandler):
         super().setup()
 
     def authorize(self):
-        try:
-            scheme, encoded = self.headers.get("Authorization", "").split(" ", 1)
-            if scheme.lower() == "basic":
-                auth = base64.b64decode(encoded, validate=True)
-                if hmac.compare_digest(auth, self.server.credentials):
-                    return True
-        except (ValueError, binascii.Error):
-            pass
+        self.policy = getattr(self.server, "browser_policy", DEFAULT_BROWSER_POLICY)
+        self.audit = getattr(self.server, "command_audit", None)
+        self.principal, self.assertion = self.policy.verify(
+            self.headers, self.client_address[0], self.command, self.path, self.server.credentials)
+        if self.principal is not None:
+            return True
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="WLAN Monitor", charset="UTF-8"')
+        if self.policy.mode != "proxy":
+            self.send_header("WWW-Authenticate", 'Basic realm="WLAN Monitor", charset="UTF-8"')
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
         return False
+
+    def denied(self, action, reason="permission_required", *, command=False, target=None):
+        if command and self.audit is not None:
+            self.audit.deny(self.principal, action, reason, target)
+        self.send_json(403, {"error": "Permission denied."})
+
+    def check_origin_and_csrf(self, action):
+        origin = self.headers.get_all("Origin", [])
+        csrf = self.headers.get_all("X-CSRF-Token", [])
+        expected = self.policy.csrf(self.principal).encode()
+        if (self.policy.origin is None or origin != [self.policy.origin] or len(csrf) != 1
+                or not hmac.compare_digest(csrf[0].encode(), expected)):
+            self.denied(action, "origin_or_csrf", command=True)
+            return False
+        return True
+
+    def command_payload(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or self.headers.get_all("Transfer-Encoding"):
+            raise ValueError("Invalid body framing")
+        length = int(lengths[0])
+        if not 0 < length <= 512 or self.headers.get_content_type() != "application/json":
+            raise ValueError("Invalid request")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Invalid body length")
+        if self.assertion and not hmac.compare_digest(self.assertion[0], hashlib.sha256(raw).hexdigest()):
+            raise PermissionError("Invalid request binding")
+        return json.loads(raw, object_pairs_hook=unique_object)
+
+    def can(self, action, scope=None, *, write=False):
+        if scope is None:
+            return self.policy.allowed(self.principal, action, write=write)
+        return self.policy.allows_scope(self.principal, action, scope, write=write)
+
+    def save_approval(self, action, commands):
+        if self.audit is None:
+            raise AuditUnavailable("No command audit configured")
+        if commands:
+            self.audit.approve(self.principal, action, commands, self.assertion[1] if self.assertion else None)
+
+    def station_scope(self, snapshot, node):
+        return self.policy.station_scope(snapshot, node)
+
+    def can_offer_target(self, snapshot, source, target):
+        # Presentation only. Authorization is checked again on submission and handoff.
+        scopes = [self.station_scope(snapshot, node) for node in (source, target)]
+        return (all(scope is not None and self.can("station.read", scope)
+                    and self.can("steer", scope, write=True) for scope in scopes)
+                and (self.policy.mode != "proxy" or
+                     (scopes[0]["site"] == scopes[1]["site"] and scopes[0]["ess"] == scopes[1]["ess"])))
 
     def send_data(self, status, content_type, content, *, policy=CONTENT_POLICY):
         self.send_response(status)
@@ -921,30 +1077,104 @@ class WebHandler(BaseHTTPRequestHandler):
         self.send_data(status, "application/json; charset=utf-8", json.dumps(obj).encode())
 
     def do_GET(self):
+        if self.path.partition("?")[0] == "/api/observer":
+            self.send_json(404, {"error": "Not found"})
+            return
         if not self.authorize():
             return
         url = urlsplit(self.path)
+        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+            self.send_json(400, {"error": "Unexpected request body."})
+            return
+        if url.path == "/api/session":
+            self.send_json(200, {"csrf": self.policy.csrf(self.principal)})
+            return
+        if url.path == "/api/station-details":
+            self.station_details(parse_qs(url.query))
+            return
+        action = ("station.read" if url.path in {"/api/btm-dialogs", "/api/roam-diagnostics", "/api/wlan-measurements",
+                                                "/api/statistics", "/api/logs", "/api/events"}
+                  else "view")
+        if not self.can(action):
+            self.denied(action)
+            return
         if url.path == "/":
             document = DASHBOARD.read_text(encoding="utf-8")
             self.send_data(200, "text/html; charset=utf-8", document.encode(), policy=dashboard_policy(document))
         elif url.path == "/favicon.ico":
             self.send_data(204, "image/x-icon", b"")
+        elif url.path == "/api/ingress":
+            registry = getattr(self.server, "registry", None)
+            self.send_json(200, {"enabled": registry is not None,
+                                 "counters": registry.summary() if registry else []})
         elif url.path == "/api/status":
             query = parse_qs(url.query)
             topology = query.get("view") == ["aps"]
-            self.send_json(200, read_overview(self.server.aliases, self.server.observer_auth is not None,
+            station_read = self.can("station.read")
+            self.send_json(200, read_overview(self.server.aliases, self.server.observer_enabled,
                                               self.server.fritz, self.server.vendors, self.server.deployments,
-                                              include_clients=not topology and query.get("clients") != ["0"],
-                                              include_topology=topology))
+                                              include_clients=station_read and not topology and query.get("clients") != ["0"],
+                                              include_topology=topology, include_client_names=station_read,
+                                              can_offer_target=self.can_offer_target))
         elif url.path == "/api/deployments":
             with database() as conn:
                 status = deployment_overview(conn, self.server.aliases, self.server.deployments,
-                                             self.server.observer_auth is not None)
+                                             self.server.observer_enabled)
             status["fritzbox"] = self.server.fritz.status()
             status["storage"] = storage_status()
+            status["csrf"] = self.policy.csrf(self.principal)
+            targets = status.get("targets", [])
+            for target in targets:
+                scope = self.policy.deploy_scope(target["ip"])
+                target["can_deploy"] = scope is not None and self.can("deploy", scope, write=True)
+            status["can_deploy_all"] = self.can("deploy", write=True) and all(ap["can_deploy"] for ap in targets)
             self.send_json(200, status)
-        elif url.path == "/api/station-details":
-            self.station_details(parse_qs(url.query))
+        elif url.path == "/api/btm-dialogs":
+            query = parse_qs(url.query, keep_blank_values=True)
+            try:
+                with database() as conn:
+                    dialogs = btm_dialogs.read(conn, query.get("mac", [""])[0],
+                                               round(time.time() * roam_events.SECOND),
+                                               query.get("initiator", [None])[0])
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+            else:
+                self.send_json(200, dialogs)
+        elif url.path == "/api/roam-diagnostics":
+            query = parse_qs(url.query, keep_blank_values=True)
+            try:
+                configuration = roam_diagnostics.policy()
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                self.send_json(503, {"error": "Invalid roaming diagnostics configuration."})
+                return
+            try:
+                with database() as conn:
+                    conn.execute("BEGIN")
+                    result = roam_diagnostics.read(conn, query.get("mac", [""])[0],
+                                                   round(time.time() * roam_events.SECOND),
+                                                   query.get("site", [None])[0], query.get("ess", [None])[0],
+                                                   configuration)
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+            else:
+                self.send_json(200, result)
+        elif url.path == "/api/wlan-measurements":
+            try:
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=1)
+                if query and set(query) != {"session"}:
+                    raise ValueError("Invalid measurement query")
+                selected = wlan_probe.session_id(query["session"][0]) if query else None
+                runs = wlan_results.read(wlan_results.storage_path(DB))
+                run = next((item for item in runs if item["session"] == selected), None) if selected else None
+                if run and run["wlan"] and run.get("station"):
+                    run["track_window"] = wlan_results.track_window(run["wlan"])
+                    with database() as conn:
+                        run["tracks"] = wlan_results.tracks(conn, run["station"], run["track_window"], run["wlan"])
+                self.send_json(200, {"sessions": runs if not selected else [], "selected": run})
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Measurement data temporarily unavailable."})
         elif url.path == "/api/statistics":
             try:
                 stats = read_statistics(int(parse_qs(url.query).get("hours", ["24"])[0]), self.server.aliases)
@@ -972,6 +1202,9 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.handle_post()
+        except AuditUnavailable:
+            LOG.warning("Browser command rejected because audit storage is unavailable or the request was already recorded")
+            self.send_json(503, {"error": "Command not accepted. Check audit storage and current command status."})
         except sqlite3.OperationalError as error:
             if not is_storage_error(error):
                 raise
@@ -986,51 +1219,37 @@ class WebHandler(BaseHTTPRequestHandler):
         if self.path == "/api/station-details":
             self.enqueue_station_details()
             return
-        if self.path != "/api/observer" or self.server.observer_auth is None:
-            self.send_json(404, {"error": "Not found"})
-            return
-        if not hmac.compare_digest(
-            self.headers.get("Authorization", "").encode(), self.server.observer_auth
-        ):
-            self.send_json(401, {"error": "Invalid observer token"})
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= MAX_SNAPSHOT_BYTES:
-                raise ValueError("Invalid request size")
-            payload = self.rfile.read(length)
-            snapshot = json.loads(payload)
-            if not isinstance(snapshot, dict) or not all(
-                isinstance(snapshot.get(k), dict) for k in ("remote_info", "get_clients")
-            ):
-                raise ValueError("Invalid snapshot format")
-        except (ValueError, UnicodeError, TimeoutError, RecursionError):
-            self.send_json(400, {"error": "Invalid snapshot"})
-            return
-        now = time.time()
-        retained = {key: value for key, value in snapshot.items() if key not in ("station_result", "deploy_result")}
-        with database() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO observer (id, received, snapshot) VALUES (1, ?, ?)",
-                (now, json.dumps(retained, ensure_ascii=False, separators=(",", ":"))),
-            )
-            job = self.server.deployments.exchange(conn, snapshot, now)
-            station = self.server.deployments.exchange_station_query(conn, snapshot, now)
-        self.send_json(200, {"ok": True, "deployment": job, "station_query": station})
+        self.send_json(404, {"error": "Not found"})
 
     def station_details(self, query):
         deployments = self.server.deployments
         request_id = query.get("id", [None])[0]
         if request_id is not None:
+            try:
+                command = self.audit.get(request_id) if self.audit is not None else None
+            except AuditUnavailable:
+                self.send_json(503, {"error": "Command status unavailable."})
+                return
+            if (not command or command["actor"] != self.principal.actor or command["profile"] != self.principal.profile
+                    or command["action"] not in {"station.read", "steer"}):
+                self.send_json(404, {"error": "The station query expired."})
+                return
+            binding = json.loads(command["target"])
+            if not all(self.can(command["action"], scope, write=True)
+                       and (self.policy.mode != "proxy" or self.policy.radios.get(scope["node"]) == scope)
+                       for scope in binding["scopes"]):
+                self.send_json(404, {"error": "The station query expired."})
+                return
             with database() as conn:
                 row = conn.execute("SELECT created, result, mac, steer FROM station_queries WHERE id = ?", (request_id,)).fetchone()
-                report = conn.execute("SELECT received, snapshot FROM observer WHERE id = 1").fetchone() if row and row["steer"] else None
+                report, age = (read_observer(conn) if row and row["steer"] and self.server.observer_enabled
+                               else (None, None))
             now = time.time()
             if not row or now - row["created"] > STATION_TIMEOUT:
                 self.send_json(404, {"error": "The station query expired."})
             else:
                 result = json.loads(row["result"]) if row["result"] else {"pending": True}
-                if result.get("sent") and not result.get("roamed") and report and now - report["received"] <= deployments.freshness:
+                if result.get("sent") and not result.get("roamed") and report and age <= deployments.freshness:
                     snapshot = json.loads(report["snapshot"])
                     result["roamed"] = target_association_observed(snapshot, json.loads(row["steer"]), row["mac"])
                 self.send_json(200, result)
@@ -1040,43 +1259,66 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "Invalid client MAC."})
             return
         node = query.get("node", [""])[0]
-        result = {"csrf": deployments.csrf, "can_query": deployments.enabled, "identity": {},
+        result = {"csrf": self.policy.csrf(self.principal), "can_query": False, "identity": {},
                   "candidates": [], "previous_sightings": [], "unobserved_radios": [],
                   "can_steer": False, "sighting_max_age_seconds": SIGHTING_MAX_AGE,
                   "steering_block_reason": "No observer snapshot is available."}
         with database() as conn:
-            row = conn.execute("""
-                SELECT at, ap, bss FROM logs WHERE mac = ? AND kind = 'connected' AND auth = 'ft'
-                ORDER BY at DESC, id DESC LIMIT 1
-            """, (mac,)).fetchone()
-            result["last_ft"] = dict(row) if row else None
-            report = conn.execute("SELECT received, snapshot FROM observer WHERE id = 1").fetchone() if node else None
-            now = time.time()
-            if report:
-                snapshot = json.loads(report["snapshot"])
+            report, age = read_observer(conn) if node and self.server.observer_enabled else (None, None)
+            snapshot = json.loads(report["snapshot"]) if report else {}
+            scope = self.station_scope(snapshot, node) if node else None
+            global_read = self.can("station.read")
+            if not global_read and (scope is None or not self.can("station.read", scope)
+                                    or not report or age > deployments.freshness
+                                    or connected_nodes(snapshot, mac) != [node]):
+                self.denied("station.read")
+                return
+            result["last_ft"] = None
+            if global_read:
+                row = conn.execute("""
+                    SELECT at, ap, bss FROM logs WHERE mac = ? AND kind = 'connected' AND auth = 'ft'
+                    ORDER BY at DESC, id DESC LIMIT 1
+                """, (mac,)).fetchone()
+                result["last_ft"] = dict(row) if row else None
+            if report and scope is not None and self.can("station.read", scope):
                 source = snapshot["remote_info"].get(node)
                 ssid = source.get("ssid") if isinstance(source, dict) else None
-                if isinstance(ssid, str) and ssid:
+                # The FRITZ!Box inventory matches MAC and SSID across sites and ESSes.
+                if global_read and isinstance(ssid, str) and ssid:
                     result["identity"] = self.server.fritz.lookup(mac, ssid, include_inactive=True)
-                age = max(0, now - report["received"])
                 if age > deployments.freshness:
                     result["steering_block_reason"] = f"The observer snapshot is {int(age)} s old. Roaming requires a fresh snapshot."
                 else:
-                    targets, _ = deployments.read_targets() if deployments.enabled else ({}, None)
-                    result["steering_block_reason"] = steering_block_reason(snapshot, node, mac, targets)
-                    result["can_steer"] = result["steering_block_reason"] is None
+                    targets, _ = deployments.read_targets() if deployments.actions else ({}, None)
+                    result["can_query"] = (deployments.station_read_enabled and self.can("station.read", scope, write=True)
+                                           and observer_supports(snapshot, "station.read")
+                                           and node.partition("#")[0] in targets)
+                    result["steering_block_reason"] = (steering_block_reason(snapshot, node, mac, targets)
+                                                       if deployments.steering_enabled else "Steering is disabled.")
+                    result["can_steer"] = result["steering_block_reason"] is None and self.can("steer", scope, write=True)
+                    if not result["can_steer"] and result["steering_block_reason"] is None:
+                        result["steering_block_reason"] = "Steering is unavailable for this account."
                 if isinstance(ssid, str) and ssid and node in connected_nodes(snapshot, mac):
-                    candidates = station_candidates(snapshot, report["received"], node, mac, now, include_old=True,
+                    candidates = station_candidates(snapshot, age, node, mac, include_old=True,
                                                     allowed_bssids=deployments.allowed_bssids)
                     names = dict(conn.execute("SELECT bssid, ap FROM radios"))
-                    nodes = observer_state(dict(snapshot, get_clients={}), report["received"], self.server.aliases, names)["nodes"]
+                    nodes = observer_state(dict(snapshot, get_clients={}), report["received"],
+                                           self.server.aliases, names, age=age)["nodes"]
                     radios = {radio["node"]: dict(radio, ap_width=METRICS.ap_width(radio["bssid"], radio["freq"]))
                               for radio in nodes if radio["ssid"] == ssid and radio["bssid"]
                               and radio["node"] != node and radio["bssid"] != canonical_mac(source.get("bssid"))}
+                    for radio_node in list(radios):
+                        radio_scope = self.station_scope(snapshot, radio_node)
+                        if radio_scope is None or not self.can("station.read", radio_scope):
+                            radios.pop(radio_node)
                     for candidate in candidates:
-                        radio = radios.pop(candidate["node"])
+                        radio = radios.pop(candidate["node"], None)
+                        if radio is None:
+                            continue
                         radio.update(signal=candidate["signal"], age=candidate["age"],
-                                     eligible=candidate["recent"] and candidate["nr"] is not None)
+                                     eligible=result["can_steer"] and candidate["recent"]
+                                     and candidate["nr"] is not None
+                                     and self.can_offer_target(snapshot, node, candidate["node"]))
                         result["candidates" if candidate["recent"] else "previous_sightings"].append(radio)
                     result["unobserved_radios"] = list(radios.values())
         self.send_json(200, result)
@@ -1085,56 +1327,98 @@ class WebHandler(BaseHTTPRequestHandler):
         if not self.authorize():
             return
         deployments = self.server.deployments
-        if not hmac.compare_digest(self.headers.get("X-CSRF-Token", "").encode(), deployments.csrf.encode()):
-            self.send_json(403, {"error": "Invalid station query token."})
-            return
+        action = "station.read"
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 512 or self.headers.get_content_type() != "application/json":
-                raise ValueError("Invalid request")
-            payload = json.loads(self.rfile.read(length))
+            payload = self.command_payload()
             if (not isinstance(payload, dict) or set(payload) not in ({"node", "mac"}, {"node", "mac", "target"})
-                    or not all(isinstance(val, str) for val in payload.values())):
+                    or not all(isinstance(val, str) and 0 < len(val) <= 128 for val in payload.values())):
                 raise ValueError("Invalid station query")
             mac = payload["mac"].lower()
             if not re.fullmatch(MAC, mac):
                 raise ValueError("Invalid client MAC")
+            for key in ("node", "target"):
+                if key in payload:
+                    ap, _, interface = payload[key].partition("#")
+                    if str(ipaddress.IPv4Address(ap)) != ap or not HOSTAPD_INTERFACE.fullmatch(interface):
+                        raise ValueError("Invalid radio identifier")
+            action = "steer" if "target" in payload else "station.read"
+        except PermissionError:
+            self.denied(action, "request_binding", command=True)
+            return
         except (ValueError, UnicodeError, TimeoutError, RecursionError):
+            if not self.check_origin_and_csrf(action):
+                return
             self.send_json(400, {"error": "Invalid station query."})
+            return
+        if not self.check_origin_and_csrf(action):
             return
         with database() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            status, result = deployments.enqueue_station_query(conn, payload["node"], mac, payload.get("target"))
+            row, _ = read_observer(conn)
+            snapshot = json.loads(row["snapshot"]) if row else {}
+            scopes = [self.station_scope(snapshot, payload[key]) for key in ("node", "target") if key in payload]
+            binding = {"scopes": scopes, "station": mac}
+            if any(scope is None or not self.can(action, scope, write=True) for scope in scopes):
+                self.denied(action, command=True, target=binding)
+                return
+            if action == "steer" and self.policy.mode == "proxy" and (
+                    scopes[0]["ess"] != scopes[1]["ess"] or scopes[0]["site"] != scopes[1]["site"]):
+                self.denied(action, "target_ess_or_site_mismatch", command=True, target=binding)
+                return
+            status, result = deployments.enqueue_station_query(
+                conn, payload["node"], mac, payload.get("target"),
+                on_enqueue=lambda command_id: self.save_approval(action, [(command_id, binding, "browser_request")]))
+            if status != 202 and self.audit is not None:
+                self.audit.deny(self.principal, action, "station_action_unavailable", binding)
         self.send_json(status, result)
 
     def enqueue_deployment(self):
-        if not self.authorize():
+        if not self.authorize() or not self.check_origin_and_csrf("deploy"):
             return
         deployments = self.server.deployments
-        if not deployments.enabled:
-            self.send_json(404, {"error": "Telemetry deployment disabled"})
-            return
-        if not hmac.compare_digest(self.headers.get("X-CSRF-Token", "").encode(), deployments.csrf.encode()):
-            self.send_json(403, {"error": "Invalid deployment token. Refresh the page."})
-            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 512 or self.headers.get_content_type() != "application/json":
-                raise ValueError("Invalid request")
-            payload = json.loads(self.rfile.read(length))
-            if not isinstance(payload, dict) or set(payload) != {"ap"}:
+            payload = self.command_payload()
+            if (not isinstance(payload, dict) or set(payload) != {"ap"}
+                    or not isinstance(payload["ap"], str)):
                 raise ValueError("Invalid deployment request")
+            ap = payload["ap"]
+            if ap != "all" and str(ipaddress.IPv4Address(ap)) != ap:
+                raise ValueError("Invalid deployment AP")
+        except PermissionError:
+            self.denied("deploy", "request_binding", command=True)
+            return
         except (ValueError, UnicodeError, TimeoutError, RecursionError):
             self.send_json(400, {"error": "Invalid deployment request"})
             return
-        with database() as conn:
-            status, result = deployments.enqueue(conn, payload["ap"])
+        scope = self.policy.deploy_scope(ap) if ap != "all" else {"site": None, "ess": None}
+        if scope is None or not self.can("deploy", scope, write=True):
+            self.denied("deploy", command=True, target=scope)
+            return
+        if not deployments.enabled:
+            self.send_json(404, {"error": "Telemetry deployment disabled"})
+            return
+
+        def approve(commands):
+            bindings = [(command_id, self.policy.deploy_scope(address)) for command_id, address in commands]
+            if any(scope is None or not self.can("deploy", scope, write=True) for _, scope in bindings):
+                raise PermissionError("At least one AP lacks deployment permission")
+            self.save_approval("deploy", [(command_id, scope, "browser_request") for command_id, scope in bindings])
+
+        try:
+            with database() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                status, result = deployments.enqueue(conn, ap, on_enqueue=approve)
+                if status != 202 and self.audit is not None:
+                    self.audit.deny(self.principal, "deploy", "deployment_unavailable", scope)
+        except PermissionError:
+            self.denied("deploy", command=True)
+            return
         self.send_json(status, result)
 
     def log_message(self, fmt, *args):
-        # Browser polling and snapshots would otherwise dominate container logs.
+        # Browser polling would otherwise dominate container logs.
         if len(args) >= 2 and str(args[1]).startswith(("4", "5")):
-            super().log_message(fmt, *args)
+            LOG.info("Browser HTTP request returned %s", args[1])
 
 
 def cleanup(stop):
@@ -1161,6 +1445,9 @@ def cleanup(stop):
                 conn.execute("DELETE FROM association_akm WHERE reported < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM radios WHERE seen < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM telemetry_agents WHERE seen < ?", (now - RETENTION * 86400,))
+                roam_diagnostics.trim(conn, round(now * roam_events.SECOND))
+                roam_events.trim(conn, round(now * roam_events.SECOND))
+                btm_dialogs.refresh(conn, btm_dialogs.trim(conn, round(now * roam_events.SECOND)))
             if expired < 5000:
                 delay = 300
         except sqlite3.Error as error:
@@ -1182,7 +1469,7 @@ def syslog_mode():
 
 
 @contextmanager
-def syslog_receiver():
+def syslog_receiver(registry=None):
     mode = syslog_mode()
     limit = int(os.environ.get("SYSLOG_MAX_CONNECTIONS", "128"))
     if mode == "relay":
@@ -1199,6 +1486,7 @@ def syslog_receiver():
     else:
         raise ValueError("SYSLOG_MODE must be direct, relay, or auto")
     with receiver as server:
+        server.registry = registry
         threading.Thread(target=server.serve_forever, daemon=True).start()
         LOG.info("Syslog receiver started in %s mode", mode)
         try:
@@ -1211,14 +1499,122 @@ class WebServer(BoundedRequests, ThreadingHTTPServer):
     pass
 
 
+def authorize_handoff(audit, policy, snapshot, job, action):
+    try:
+        command = audit.get(job["id"])
+        if not command or command["action"] != action or command["state"] != "approved":
+            return False
+        if command["expires"] <= time.time():
+            audit.transition(job["id"], "approved", "blocked", "approval_expired")
+            return False
+        binding = json.loads(command["target"])
+        principal = Principal(command["actor"], "", command["profile"])
+        if action == "deploy":
+            scope = policy.deploy_scope(job["ap"])
+            valid = binding == scope and policy.allows_scope(principal, action, scope, write=True)
+        else:
+            node = f'{job["ap"]}#hostapd.{job["iface"]}'
+            nodes = [node, job["steer"]["target"]] if action == "steer" else [node]
+            scopes = [policy.station_scope(snapshot, target) for target in nodes]
+            connected = connected_nodes(snapshot, job["mac"])
+            valid = (binding == {"scopes": scopes, "station": job["mac"]} and node in connected
+                     and all(policy.allows_scope(principal, action, scope, write=True) for scope in scopes)
+                     and (policy.mode != "proxy" or connected == [node]))
+            if valid and action == "steer" and policy.mode == "proxy":
+                valid = scopes[0]["ess"] == scopes[1]["ess"] and scopes[0]["site"] == scopes[1]["site"]
+        if not valid:
+            audit.transition(job["id"], "approved", "blocked", "target_or_permission_changed")
+            return False
+        # A committed handoff is never repeated, even if the Observer misses this reply.
+        return audit.transition(job["id"], "approved", "handed_off", "observer_handoff")
+    except AuditUnavailable:
+        LOG.warning("Command handoff blocked by unavailable audit storage")
+        return False
+
+
+def record_observer_audit(audit, command_id, state, *, observed=False):
+    try:
+        if observed:
+            audit.transition(command_id, "success", "observed", "target_association", "target_association_observed")
+        else:
+            audit.transition(command_id, "handed_off", state, "observer_result")
+    except AuditUnavailable:
+        LOG.warning("Observer result could not be recorded in the command audit")
+
+
+def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None):
+    if (not all(isinstance(snapshot.get(k), dict) for k in ("remote_info", "get_clients"))
+            or not valid_action_capabilities(snapshot.get("action_capabilities"))):
+        raise ValueError("Invalid snapshot")
+    retained = {k: v for k, v in snapshot.items() if k not in ("station_result", "deploy_result")}
+    payload = json.dumps(retained, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    try:
+        with database() as conn:
+            conn.execute("PRAGMA busy_timeout=1500")
+            conn.execute("BEGIN IMMEDIATE")
+            age = (time.monotonic_ns() - sampled) / 1e9
+            if not 0 <= age <= min(15, deployments.freshness):
+                raise ValueError("Expired snapshot")
+            now = time.time()
+            conn.execute(
+                "INSERT OR REPLACE INTO observer (id, received, snapshot, sampled_ns) VALUES (1, ?, ?, ?)",
+                (now - age, payload, sampled),
+            )
+            authorize = None
+            on_result = None
+            if audit is not None:
+                authorize = lambda job, action: authorize_handoff(audit, policy, snapshot, job, action)
+                on_result = lambda command_id, state, **kwargs: record_observer_audit(audit, command_id, state, **kwargs)
+            job = deployments.exchange(conn, snapshot, now, authorize=authorize, on_result=on_result)
+            station = deployments.exchange_station_query(
+                conn, snapshot, now, sample_age=age, authorize=authorize, on_result=on_result)
+            reply = {"ok": True, "deployment": job, "station_query": station}
+            observer_channel.encode(reply, observer_channel.MAX_REPLY)
+    except sqlite3.OperationalError as error:
+        if is_storage_error(error):
+            record_storage(error=error.sqlite_errorname)
+        raise
+    return reply
+
+
+def reset_observer(name):
+    # A cached pre-upgrade snapshot cannot authorize new jobs. Bind pending work
+    # to one configured identity and preserve claims across same-name restarts.
+    with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS observer_binding (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        old = conn.execute("SELECT name FROM observer_binding WHERE id = 1").fetchone()
+        conn.execute("DELETE FROM observer")
+        if old is None or old["name"] != name:
+            conn.execute("INSERT OR REPLACE INTO observer_binding VALUES (1, ?)", (name,))
+            reason = "Observer binding changed. Check the AP before retrying."
+            for row in conn.execute("""
+                UPDATE telemetry_deployments SET state = 'error', detail = ?, updated = ?
+                WHERE state IN ('queued', 'running') RETURNING ap
+            """, (reason, time.time())).fetchall():
+                record_action(conn, time.time(), row["ap"], "Deployment", "Observer binding changed")
+            conn.execute("UPDATE station_queries SET result = ? WHERE result IS NULL",
+                         (json.dumps({"error": reason}),))
+
+
 def serve():
-    password = os.environ["WEB_PASSWORD"]
+    policy = BrowserPolicy.load(os.environ.get("WEB_ACCESS_CONFIG", "/config/web-access.json"))
+    password = os.environ.get("WEB_PASSWORD", "")
     username = os.environ.get("WEB_USER", "admin")
-    token = os.environ.get("OBSERVER_TOKEN", "")
-    if len(password) < 12:
+    audit = CommandAudit(os.environ.get("COMMAND_AUDIT_DB", "/audit/commands.sqlite3"),
+                         int(os.environ.get("COMMAND_AUDIT_MAX_MIB", "32")))
+    try:
+        audit.initialize()
+    except AuditUnavailable:
+        LOG.warning("Command audit startup unavailable. Browser commands remain blocked until audit is available.")
+    mode = os.environ.get("OBSERVER_CHANNEL", "off")
+    if mode not in ("off", "unix") or os.environ.get("OBSERVER_TOKEN") or os.environ.get("OBSERVER_URL"):
+        raise SystemExit("Use OBSERVER_CHANNEL=unix with a separate key volume. HTTP observer input was removed.")
+    enabled = mode == "unix"
+    if not enabled and os.environ.get("TELEMETRY_DEPLOY") == "1":
+        raise SystemExit("AP actions require the private observer channel.")
+    if policy.mode != "proxy" and len(password) < 12:
         raise SystemExit("WEB_PASSWORD muss mindestens 12 Zeichen haben.")
-    if token and len(token) < 32:
-        raise SystemExit("OBSERVER_TOKEN muss mindestens 32 Zeichen haben.")
     alias_path = Path(os.environ.get("AP_ALIASES", "/config/access-points.json"))
     aliases = json.loads(alias_path.read_bytes()) if alias_path.is_file() else {}
     for address, name in aliases.items():
@@ -1231,12 +1627,19 @@ def serve():
     fritz = FritzInventory(os.environ.get("FRITZBOX_CONFIG", "/config/fritzboxes.json"),
                            max(30, int(os.environ.get("FRITZBOX_INTERVAL", "90"))))
     stop = threading.Event()
-    with syslog_receiver(), WebServer(
+    deployments = Deployments(enabled and os.environ.get("TELEMETRY_DEPLOY") == "1", ACTION_MAX_AGE)
+    channel = (observer_channel.listener(lambda data, stamp: observer_exchange(
+                                             deployments, data, stamp, audit=audit, policy=policy),
+                                         on_start=reset_observer) if enabled else nullcontext())
+    with channel, ap_receivers() as registry, WebServer(
         (bind, http_port), WebHandler, max_connections=int(os.environ.get("WEB_MAX_CONNECTIONS", "32"))
     ) as web:
         web.credentials = f"{username}:{password}".encode()
-        web.observer_auth = f"Bearer {token}".encode() if token else None
-        web.deployments = Deployments(bool(token) and os.environ.get("TELEMETRY_DEPLOY") == "1", ACTION_MAX_AGE)
+        web.browser_policy = policy
+        web.command_audit = audit
+        web.registry = registry
+        web.observer_enabled = enabled
+        web.deployments = deployments
         web.aliases = aliases
         web.vendors = vendors
         web.fritz = fritz
@@ -1255,11 +1658,30 @@ def main():
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     imports = parser.add_subparsers(dest="command")
+    export = imports.add_parser("export-command-audit")
+    export.add_argument("--after", type=int, default=0)
+    export.add_argument("--limit", type=int, default=500)
     old_logs = imports.add_parser("import-logread")
     old_logs.add_argument("--ap", required=True)
     old_logs.add_argument("--timezone", default=str(TIMEZONE))
     old_logs.add_argument("file", nargs="?", default="-")
+    measurement = imports.add_parser("import-wlan-measurement")
+    measurement.add_argument("--station")
+    measurement.add_argument("file", type=argparse.FileType("rb"))
     args = parser.parse_args()
+    if args.command == "export-command-audit":
+        audit = CommandAudit(os.environ.get("COMMAND_AUDIT_DB", "/audit/commands.sqlite3"))
+        for event in audit.export(args.after, args.limit):
+            print(event)
+        return
+    if args.command == "import-wlan-measurement":
+        try:
+            with args.file as file:
+                report = wlan_probe.read_json(file)
+            wlan_results.store(wlan_results.storage_path(DB), report, args.station)
+        except (OSError, sqlite3.Error, TypeError, KeyError, ValueError) as error:
+            parser.error(str(error))
+        return
     initialize()
     if args.command == "import-logread":
         import sys

@@ -24,16 +24,53 @@ RUN set -euxo pipefail; \
     cmake -S usteer -B usteer/build; \
     cmake --build usteer/build --target usteerd --parallel 2; \
     install -m 0755 usteer/build/usteerd /usr/local/sbin/usteerd
-FROM alpine:3.25
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN apk upgrade --no-cache \
-    && apk --no-network --repositories-file /dev/null del musl-utils \
-    && apk add --no-cache json-c openssh-client-default python3
-COPY --from=build /usr/local/lib/*.so* /usr/local/lib/
-COPY --from=build /usr/local/bin/ubus /usr/local/bin/
-COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /usr/local/sbin/
-COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /usr/share/doc/roamwatch/
-RUN chmod 644 /usr/share/doc/roamwatch/*
+FROM alpine:3.25 AS runtime
+ARG RW_OBSERVER_ID=10003
+# Bootstrap a separate filesystem using Alpine's signed packages and keep its APK database.
+RUN set -eux; \
+    case "$RW_OBSERVER_ID" in 1[0-9][0-9][0-9][0-9]) ;; *) exit 2 ;; esac; \
+    test "$RW_OBSERVER_ID" -ge 10003; \
+    mkdir -p /rootfs/etc/apk/keys; \
+    cp /etc/apk/keys/* /rootfs/etc/apk/keys/; \
+    cp /etc/apk/repositories /rootfs/etc/apk/repositories; \
+    apk --root /rootfs --initdb --no-cache --no-scripts add \
+      alpine-baselayout-data alpine-release apk-tools ca-certificates-bundle python3 json-c openssh-client-default; \
+    apk --root /rootfs --no-network --repositories-file /dev/null info > /tmp/runtime-packages; \
+    if grep -Eq '^(busybox.*|ssl_client|bash|dash|fish|gawk|ksh|mawk|mksh|zsh)$' /tmp/runtime-packages; then \
+      printf '%s\n' 'Unexpected shell or BusyBox dependency in the runtime filesystem' >&2; exit 1; \
+    fi; \
+    for dir in /rootfs/bin /rootfs/sbin /rootfs/usr/bin /rootfs/usr/sbin; do \
+      for command in ash awk bash busybox dash fish ksh mksh sh ssl_client zsh; do \
+        test ! -e "$dir/$command" && test ! -L "$dir/$command" || exit 1; \
+      done; \
+    done; \
+    awk -F: -v id="$RW_OBSERVER_ID" '$1 == "observer" || $3 == id { collision = 1 } END { exit collision }' /rootfs/etc/passwd /rootfs/etc/group; \
+    printf 'observer:x:%s:\n' "$RW_OBSERVER_ID" >> /rootfs/etc/group; \
+    printf 'observer:x:%s:%s:observer:/home/observer:/sbin/nologin\n' "$RW_OBSERVER_ID" "$RW_OBSERVER_ID" >> /rootfs/etc/passwd; \
+    install -d -m 0755 /rootfs/run /rootfs/var; \
+    if [ -d /rootfs/var/run ] && [ ! -L /rootfs/var/run ]; then rmdir /rootfs/var/run; fi; \
+    ln -sfn /run /rootfs/var/run; \
+    test "$(readlink /rootfs/var/run)" = /run; \
+    install -d -m 1777 /rootfs/tmp; \
+    install -d -o 10001 -g 10001 -m 0750 \
+      /rootfs/run/roamwatch-ingress /rootfs/run/roamwatch-channel /rootfs/run/roamwatch-keys; \
+    install -d -o "$RW_OBSERVER_ID" -g "$RW_OBSERVER_ID" -m 0700 /rootfs/home/observer /rootfs/run/ubus
+COPY --from=build /usr/local/lib/*.so* /rootfs/usr/local/lib/
+COPY --from=build /usr/local/bin/ubus /rootfs/usr/local/bin/
+COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /rootfs/usr/local/sbin/
+COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /rootfs/usr/share/doc/roamwatch/
+COPY observer.py tls_relay.py telemetry_worker.py syslog_server.py observer_channel.py observer_actions.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init /rootfs/app/
+COPY --chown=0:0 observer-ubus-acl.json /rootfs/etc/roamwatch/ubus-acl.d/observer.json
+RUN chmod 644 /rootfs/app/*.py /rootfs/app/ap-station-telemetry.sh /rootfs/app/ap-station-telemetry.init /rootfs/usr/share/doc/roamwatch/* \
+    && chmod 755 /rootfs/app /rootfs/etc/roamwatch /rootfs/etc/roamwatch/ubus-acl.d /rootfs/usr/share/doc/roamwatch \
+    && chmod 444 /rootfs/etc/roamwatch/ubus-acl.d/observer.json
+
+FROM scratch
+COPY --from=runtime /rootfs/ /
+ARG RW_OBSERVER_ID=10003
+ENV RW_OBSERVER_ID=$RW_OBSERVER_ID
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/observer PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
-COPY observer.py telemetry_worker.py syslog_server.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init ./
+USER observer:observer
 CMD ["python", "/app/observer.py"]

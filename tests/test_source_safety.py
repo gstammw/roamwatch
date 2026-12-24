@@ -51,6 +51,16 @@ class SourceSafetyTests(unittest.TestCase):
         self.assertIn("literal credential", result.stderr)
         self.assertNotIn(secret, result.stderr)
 
+    def test_channel_key_is_private_even_when_renamed(self):
+        self.write("copy.txt", '{"current":"' + "a" * 64 + '"}')
+        self.write("channel.json", "{}")
+        self.git("add", "-f", "copy.txt", "channel.json")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("observer channel key pattern", result.stderr)
+        self.assertIn("channel.json", result.stderr)
+        self.assertNotIn("a" * 64, result.stderr)
+
     def test_push_rejects_a_secret_removed_from_the_tip(self):
         self.write("README.md", "Example repository\n")
         self.git("add", ".")

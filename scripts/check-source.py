@@ -22,7 +22,7 @@ SCREENSHOTS = {
 }
 LOCAL_DIRS = {".ssh", "deploy-ssh", "secrets", "backups", "instance"}
 LOCAL_FILES = re.compile(
-    r"^(?:\.env(?:\..*)?|\.envrc|.+\.env|id_(?:dsa|ecdsa|ed25519|rsa).*|known_hosts.*|authorized_keys.*|\.htpasswd|"
+    r"^(?:channel\.json|\.env(?:\..*)?|\.envrc|.+\.env|id_(?:dsa|ecdsa|ed25519|rsa).*|known_hosts.*|authorized_keys.*|\.htpasswd|"
     r"(?:docker-)?compose\.override\.ya?ml|.*(?:\.local\.ya?ml|\.key|\.pem|\.pub|\.p12|\.pfx|"
     r"\.password|\.sqlite[^/]*|\.db(?:-wal|-shm|-journal)?|\.log(?:\..*)?|~))$",
     re.IGNORECASE,
@@ -80,6 +80,8 @@ def file_problem(name, mode, oid, manifest):
         return None
     if b"\0" in data:
         return "binary file outside the approved source archives or screenshots"
+    if re.search(rb'"(?:current|old)"\s*:\s*"[a-f0-9]{64}"', data):
+        return "observer channel key pattern"
     if KEY_OR_TOKEN.search(data):
         return "private key or access token pattern"
     for match in CREDENTIAL.finditer(data):

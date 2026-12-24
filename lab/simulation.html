@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>RoamWatch • isolated simulation</title>
+<style>
+body{max-width:44rem;margin:5rem auto;padding:1rem;font:1rem/1.5 system-ui;color:#162739}
+h1{font-size:1.55rem}strong{color:#8c3812}label{display:block}
+select,button{padding:.65rem;margin:0 0 1rem;font:inherit}pre{white-space:pre-wrap}
+button{border:1px solid #53677d;background:#eef5fa;border-radius:.4rem}button:enabled{cursor:pointer}
+#stop{background:#7f2314;color:white}#out{background:#f0f3f5;padding:1rem}
+</style>
+<h1>RoamWatch • Disconnect simulation</h1>
+<p><strong>No radio command is sent.</strong> A real disconnect would interrupt network access. Reconnection is possible.</p>
+<label>Simulated station <select id="station"></select></label>
+<label>Required reason <select id="reason"><option value="">Select a reason</option>
+<option value="lab_roaming">Roaming test</option><option value="lab_recovery">Recovery test</option>
+<option value="lab_support">Support test</option></select></label>
+<button id="preview">Preview</button> <button id="confirm" disabled>Confirm simulation within 20 s</button>
+<pre id="out" aria-live="polite">Waiting for the lab session.</pre>
+<button id="refresh">Refresh</button> <button id="status" disabled>Check status</button>
+<button id="stop">Stop all simulations</button>
+<script>
+const el = id => document.getElementById(id), base = '/api/v2/disconnect-intents';
+let csrf, pending, key, statusUrl, timer, version = 0;
+function show(value) { el('out').textContent = value; }
+function reset() { version++; clearTimeout(timer); pending = null; el('confirm').disabled = true; }
+async function request(path, data, headers = {}) {
+    const res = await fetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json',
+        'X-CSRF-Token':csrf, ...headers},body:JSON.stringify(data)} : {cache:'no-store'});
+    const obj = await res.json();
+    if (!res.ok) throw Error(obj.error + (res.status === 429 ? ' • retry in '+res.headers.get('Retry-After')+' s' : ''));
+    return obj;
+}
+function bind(id, callback) {
+    el(id).onclick = async () => { try { await callback(); } catch (e) { show(e.message); } };
+}
+async function load() {
+    reset(); el('station').replaceChildren(); csrf = (await request('/api/session')).csrf;
+    for (const item of (await request(base)).choices) el('station').add(new Option(item.label, item.id));
+    show(el('station').value ? 'Select a reason and preview the target.' : 'No eligible stations.');
+}
+el('station').onchange = el('reason').onchange = reset;
+bind('refresh', load);
+bind('preview', async () => {
+    reset(); const current = version;
+    const p = await request(base, {association:el('station').value, reason:el('reason').value});
+    if (version !== current) return;
+    pending = p; key = crypto.randomUUID(); const t = p.target;
+    show([t.client,t.ssid,t.node,t.band+' GHz',t.bssid,'Age '+p.age_s+' s',p.reason,p.effect].join('\n'));
+    el('confirm').disabled = false; timer = setTimeout(reset,20000);
+});
+bind('confirm', async () => {
+    if (!pending) return;
+    const id = pending.intent;
+    statusUrl = '/api/v2/disconnect-commands/' + id; el('status').disabled = false;
+    const result = await request(base+'/'+id+'/confirm',{digest:pending.digest},{'Idempotency-Key':key});
+    reset(); show('Queued • '+result.id+' • check status');
+});
+bind('status', async () => { const s = await request(statusUrl); show(s.id+' • '+s.state+' • '+s.effect); });
+bind('stop', async () => { reset(); await request(base+'/stop',{}); show('Stopped. A prior handoff cannot be recalled.'); });
+load().catch(e => show(e.message));
+</script></html>

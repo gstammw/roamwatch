@@ -10,16 +10,18 @@ import struct
 import subprocess
 import threading
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
+from observer_channel import Client, OBSERVER
 from syslog_server import LimitedSyslogServer, RELAY_SOCKET
 from telemetry_worker import TelemetryWorker
+from tls_relay import management_tls
 
 LOG = logging.getLogger("usteer-observer")
-INTERNAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+UBUS_SOCKET = Path("/var/run/ubus/ubus.sock")
+UBUS_ACL_DIR = "/etc/roamwatch/ubus-acl.d"
 
 
 def syslog_relay_status(enabled):
@@ -82,15 +84,15 @@ def ubus(method, argument=None):
     return json.loads(output) if output.strip() else None
 
 
-def report(endpoint, token, snapshot):
-    request = urllib.request.Request(
-        endpoint,
-        data=json.dumps(snapshot).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
-    with INTERNAL_HTTP.open(request, timeout=4) as response:
-        return json.load(response)
+def configure_usteer(interface):
+    try:
+        subprocess.run(["ubus", "-t", "5", "wait_for", "usteer"], check=True, timeout=7)
+        ubus("set_config", {
+            "interfaces": [interface], "local_mode": False,
+            "ipv6": os.environ.get("USTEER_IPV6") == "1",
+        })
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError("Could not start usteer on the private ubus; check the observer ACL") from error
 
 
 def interface_for_ipv4(address):
@@ -111,57 +113,74 @@ def interface_for_ipv4(address):
     raise ValueError(f"No network interface has OBSERVER_IP {address}")
 
 
+def verify_identity():
+    import pwd
+    try:
+        user = pwd.getpwnam("observer")
+    except KeyError:
+        raise SystemExit("Missing observer account in image") from None
+    if (os.geteuid(), os.getegid()) != OBSERVER or (user.pw_uid, user.pw_gid) != OBSERVER:
+        raise SystemExit("Observer image, runtime user and configured ID must match")
+
+
 def main():
+    verify_identity()
     logging.basicConfig(level=logging.INFO)
     interface = os.environ.get("USTEER_INTERFACE", "management")
     if interface == "auto":
         interface = interface_for_ipv4(os.environ.get("OBSERVER_IP", ""))
-    endpoint = os.environ.get("OBSERVER_URL", "http://monitor:8080/api/observer")
-    token = os.environ["OBSERVER_TOKEN"]
+    if (os.environ.get("OBSERVER_CHANNEL") != "unix" or os.environ.get("OBSERVER_TOKEN")
+            or os.environ.get("OBSERVER_URL")):
+        raise SystemExit("Use the private observer channel. HTTP reporting was removed.")
     interval = float(os.environ.get("OBSERVER_INTERVAL", "3"))
+    if not 1 <= interval <= 30:
+        raise ValueError("OBSERVER_INTERVAL must be between 1 and 30 seconds")
     relay_enabled = int(os.environ.get("OBSERVER_SYSLOG_PORT", "0")) != 0
-    socket_path = Path("/var/run/ubus/ubus.sock")
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    socket_path.unlink(missing_ok=True)
+    UBUS_SOCKET.unlink(missing_ok=True)
 
-    with management_syslog(), ThreadPoolExecutor(max_workers=2) as executor, subprocess.Popen(["ubusd"]) as bus:
-        worker = TelemetryWorker(executor)
+    with (
+        closing(Client()) as client,
+        management_syslog(),
+        management_tls(),
+        ThreadPoolExecutor(max_workers=2) as executor,
+        subprocess.Popen(["ubusd", "-A", UBUS_ACL_DIR]) as bus,
+    ):
         try:
+            worker = TelemetryWorker(executor)
             for _ in range(30):
-                if socket_path.is_socket():
-                    break
                 if bus.poll() is not None:
                     raise RuntimeError("ubusd wurde beendet")
+                if UBUS_SOCKET.is_socket():
+                    break
                 time.sleep(0.1)
             else:
                 raise RuntimeError("ubusd-Socket fehlt")
             with subprocess.Popen(["usteerd"]) as daemon:
                 try:
-                    subprocess.run(["ubus", "-t", "5", "wait_for", "usteer"],
-                                   check=True, timeout=7)
-                    ubus("set_config", {
-                        "interfaces": [interface], "local_mode": False,
-                        "ipv6": os.environ.get("USTEER_IPV6") == "1",
-                    })
+                    configure_usteer(interface)
                     LOG.info("usteer empfängt auf %s", interface)
-                    failed = False
+                    failed = 0
                     while True:
                         if bus.poll() is not None or daemon.poll() is not None:
                             raise RuntimeError("ubusd oder usteerd wurde beendet")
-                        snapshot = {method: ubus(method) for method in ("remote_info", "get_clients")}
-                        snapshot["syslog_relay"] = syslog_relay_status(relay_enabled)
-                        deployment = worker.report()
                         try:
-                            response = report(endpoint, token, {**snapshot, **deployment})
+                            client.connect()
+                            sampled = time.monotonic_ns()
+                            snapshot = {method: ubus(method) for method in ("remote_info", "get_clients")}
+                            snapshot["syslog_relay"] = syslog_relay_status(relay_enabled)
+                            deployment = worker.report()
+                            response = client.exchange({**snapshot, **deployment}, sampled)
                             worker.receive(deployment, response.get("deployment"), response.get("station_query"))
                             if failed:
                                 LOG.info("Monitor wieder erreichbar")
-                            failed = False
-                        except (OSError, ValueError) as error:
+                            failed = 0
+                        except (EOFError, OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+                            client.close()
                             if not failed:
-                                LOG.warning("Monitor nicht erreichbar: %s", error)
-                            failed = True
-                        time.sleep(interval)
+                                LOG.warning("Private monitor exchange unavailable (%s)", type(error).__name__)
+                            failed = min(5, failed + 1)
+                        # Never resend a sample. Unacknowledged results stay with the worker.
+                        time.sleep(max(interval, 2 ** (failed - 1)) if failed else interval)
                 finally:
                     daemon.terminate()
         finally:

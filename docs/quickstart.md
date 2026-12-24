@@ -25,9 +25,11 @@ Point the APs at `192.0.2.10:5514/TCP`. Send a log marker from an allowed AP and
 
 ## Observer and syslog relay on a dedicated VLAN
 
-Use the observer setup from the README and bind its external Docker network to the interface on the management VLAN. On Proxmox, a VLAN tag on the VM NIC can present that VLAN untagged inside the VM. Use the actual interface in Docker's macvlan configuration. Ensure the switch permits the observer's additional MAC address. Add the separate observer token and use:
+Use the observer setup from the README and bind its external Docker network to the interface on the management VLAN. On Proxmox, a VLAN tag on the VM NIC can present that VLAN untagged inside the VM. Use the actual interface in Docker's macvlan configuration. Ensure the switch permits the observer's additional MAC address. Provision the [private channel](observer-channel.md) and configure its volume along with the network settings.
 
 ```dotenv
+ROAMWATCH_CHANNEL_KEYS=roamwatch-local-keys
+OBSERVER_ID=local
 OBSERVER_DOCKER_NETWORK=wlan-observer
 OBSERVER_IP=198.51.100.200
 OBSERVER_SYSLOG_PORT=5514

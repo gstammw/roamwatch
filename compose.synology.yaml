@@ -11,7 +11,8 @@ services:
       WEB_BIND: ${MONITOR_WEB_BIND:-0.0.0.0}
       SYSLOG_BIND: ${MONITOR_SYSLOG_BIND:-0.0.0.0}
       WEB_USER: ${WEB_USER:-admin}
-      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
+      WEB_PASSWORD: ${WEB_PASSWORD:-}
+      COMMAND_AUDIT_MAX_MIB: ${COMMAND_AUDIT_MAX_MIB:-32}
       AP_TIMEZONE: ${AP_TIMEZONE:-Europe/Berlin}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       SYSLOG_MAX_ROWS: ${SYSLOG_MAX_ROWS:-250000}
@@ -23,7 +24,8 @@ services:
       TELEMETRY_STALE_SECONDS: ${TELEMETRY_STALE_SECONDS:-30}
       ROAM_WINDOW_SECONDS: ${ROAM_WINDOW_SECONDS:-900}
       FRITZBOX_INTERVAL: ${FRITZBOX_INTERVAL:-90}
-      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
+      OBSERVER_CHANNEL: unix
+      OBSERVER_ID: ${OBSERVER_ID-local}
       SYSLOG_MODE: auto
       OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-5514}
       OBSERVER_STALE_SECONDS: ${OBSERVER_STALE_SECONDS:-90}
@@ -33,7 +35,10 @@ services:
       - "${MONITOR_WEB_LAN_IP:-${MONITOR_LAN_IP:-127.0.0.1}}:${MONITOR_WEB_PORT:-8080}:8080/tcp"
     volumes:
       - monitor-data:/data
+      - monitor-audit:/audit
       - syslog-relay:/run/roamwatch-relay
+      - observer-channel:/run/roamwatch-channel
+      - observer-keys:/run/roamwatch-keys:ro
       - "${ROAMWATCH_CONFIG_DIR:-./config}:/config:ro"
     networks:
       - backend
@@ -46,16 +51,25 @@ services:
       dockerfile: Dockerfile.observer
     restart: unless-stopped
     init: true
+    user: "10003:10003"
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     group_add: ["10001"]
+    read_only: true
+    tmpfs:
+      - /run/ubus:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
+      - /home/observer:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
+      - /tmp:rw,nosuid,nodev,noexec,size=1m,uid=10003,gid=10003,mode=0700
     pids_limit: ${OBSERVER_PIDS_LIMIT:-176}
     mem_limit: ${OBSERVER_MEMORY_LIMIT:-256m}
     volumes:
       - syslog-relay:/run/roamwatch-relay:ro
+      - observer-channel:/run/roamwatch-channel:ro
+      - observer-keys:/run/roamwatch-keys:ro
     depends_on: [monitor]
     environment:
-      OBSERVER_TOKEN: ${OBSERVER_TOKEN:?Set OBSERVER_TOKEN in .env}
+      OBSERVER_CHANNEL: unix
+      OBSERVER_ID: ${OBSERVER_ID-local}
       OBSERVER_IP: ${OBSERVER_IP:?Set OBSERVER_IP in .env}
       OBSERVER_SYSLOG_PORT: ${OBSERVER_SYSLOG_PORT:-5514}
       OBSERVER_SYSLOG_ALLOWED_SOURCES: ${OBSERVER_SYSLOG_ALLOWED_SOURCES:-}
@@ -72,7 +86,12 @@ services:
 
 volumes:
   monitor-data:
+  monitor-audit:
   syslog-relay:
+  observer-channel:
+  observer-keys:
+    external: true
+    name: "${ROAMWATCH_CHANNEL_KEYS:?Provision a dedicated observer key volume}"
 
 networks:
   backend: {}

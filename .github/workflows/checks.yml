@@ -20,7 +20,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 scripts/check-source.py --history HEAD
-      - run: python3 -m unittest discover -s tests
+      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography stunnel4 zstd
+      - run: /usr/bin/python3 -m unittest discover -s tests
+      - run: sh tests/check-ap-events.sh >/dev/null
       - run: sh tests/check-docker-context.sh
 
   compose-relay:
