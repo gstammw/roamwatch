@@ -2,7 +2,7 @@ name: Source and image checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, development/d4.3]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -13,15 +13,47 @@ permissions:
 jobs:
   source:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 scripts/check-source.py --history HEAD
-      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography stunnel4 zstd
-      - run: /usr/bin/python3 -m unittest discover -s tests
+      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography stunnel4 zstd openssh-client
+      - name: Verify test dependencies
+        run: |
+          command -v ssh-keygen
+          command -v stunnel4 || command -v stunnel
+          command -v node
+          test "$(id -u)" = "$(id -g)"
+      - name: Complete unprivileged regression
+        shell: bash
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/roamwatch-regression.txt"
+          /usr/bin/python3 - "$RUNNER_TEMP/roamwatch-regression.txt" <<'PYTHON'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text()
+          assert re.search(r'^Ran 370 tests? in ', log, re.M), 'unexpected test count'
+          skips = [line for line in log.splitlines() if " ... skipped " in line]
+          assert len(skips) == 1 and 'test_identity_mapping_migrates_legacy_root_owned_files' in skips[0], skips
+          assert re.search(r'^OK \(skipped=1\)$', log, re.M), 'unexpected test result'
+          PYTHON
+      - name: Root-only staging regression (isolated runner)
+        shell: bash
+        run: |
+          sudo -n /usr/bin/python3 -B tests/test_ssh_staging.py SSHStagingTests.test_identity_mapping_migrates_legacy_root_owned_files -v 2>&1 | tee "$RUNNER_TEMP/roamwatch-root-test.txt"
+          grep -q '^Ran 1 test in ' "$RUNNER_TEMP/roamwatch-root-test.txt"
+          grep -qx 'OK' "$RUNNER_TEMP/roamwatch-root-test.txt"
+      - name: Preserve regression logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: d43-regression
+          path: |
+            ${{ runner.temp }}/roamwatch-regression.txt
+            ${{ runner.temp }}/roamwatch-root-test.txt
+          if-no-files-found: warn
       - run: sh tests/check-ap-events.sh >/dev/null
       - run: sh tests/check-docker-context.sh
 
