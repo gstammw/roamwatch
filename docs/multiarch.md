@@ -6,6 +6,8 @@ Target platforms are Linux amd64 and arm64 for both monitor and observer. Use th
 
 The source regression and the isolated Compose relay fixture run on GitHub-hosted Ubuntu 24.04 x64 and arm64 runners. Fail-fast is disabled so that evidence for both architectures is retained. The runner and Docker daemon architecture must match the target; both built images must report the target platform and execute Python on that architecture. Existing runtime package/identity/permission and observer native-binary checks run for both images on each runner. The relay fixture uses the same local images that passed those checks. Evidence artifacts identify the source commit, local image IDs, platforms and installed packages. The existing full source regression, root-only test, history, AP and context checks remain mandatory.
 
+The first native run (52176274621) passed both full source regressions and all four native image builds and runtime package checks. Both relay fixtures stopped during container creation because the runner Docker Engine/API did not support `interface_name`. Preserve the production Compose configuration. The disposable CI runner checks Engine >= 28.1 and API >= 1.49 and, only if needed, installs Docker's signed stable packages (Engine 29.10.2); record the effective versions. The subsequent relay result remains required.
+
 ## D5.2: security and distribution
 
 Manual and version-tag image scans cover the four service/platform combinations separately and preserve the existing severity gate and exact reviewed exceptions. D5 does not grant any additional vulnerability exception or risk acceptance. The unresolved SQLite upstream dependency remains a release blocker. The native runtime test alone does not establish security or publication readiness.

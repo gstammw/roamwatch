@@ -97,6 +97,35 @@ jobs:
         run: |
           test "$(uname -m)" = "$MACHINE"
           test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
+      - name: Ensure Compose-compatible Docker Engine on CI runner
+        run: |
+          set -eu
+          docker version
+          docker compose version
+          server=$(docker version --format '{{.Server.Version}}')
+          api=$(docker version --format '{{.Server.APIVersion}}')
+          if ! dpkg --compare-versions "$server" ge 28.1 || ! dpkg --compare-versions "$api" ge 1.49; then
+            # This job runs on a disposable GitHub-hosted Ubuntu runner only.
+            # Use Docker's signed stable packages rather than changing Compose networking.
+            for pkg in docker.io docker-compose docker-compose-v2 docker-doc docker-buildx podman-docker containerd runc; do
+              if dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null | grep -qx installed; then
+                sudo apt-get remove -y "$pkg"
+              fi
+            done
+            if ! grep -Rqs 'download.docker.com/linux/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d; then
+              sudo install -m 0755 -d /etc/apt/keyrings
+              sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+              sudo chmod a+r /etc/apt/keyrings/docker.asc
+              printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable\n' "$(dpkg --print-architecture)" | sudo tee /etc/apt/sources.list.d/docker.list
+            fi
+            sudo apt-get update
+            sudo apt-get install -y docker-ce=5:29.10.2-1~ubuntu.24.04~noble docker-ce-cli=5:29.10.2-1~ubuntu.24.04~noble containerd.io docker-buildx-plugin docker-compose-plugin
+            sudo systemctl restart docker
+          fi
+          docker version
+          docker compose version
+          dpkg --compare-versions "$(docker version --format '{{.Server.Version}}')" ge 28.1
+          dpkg --compare-versions "$(docker version --format '{{.Server.APIVersion}}')" ge 1.49
       - name: Build and verify both native runtime images
         env:
           ARCH: ${{ matrix.arch }}
@@ -115,6 +144,8 @@ jobs:
             sh scripts/check-runtime-packages.sh "$image" "$service" > "native-evidence/$service-packages.txt"
           done
           printf '%s\n' "$GITHUB_SHA" > native-evidence/source-commit.txt
+          docker version > native-evidence/docker-version.txt
+          docker compose version >> native-evidence/docker-version.txt
       - name: Exercise relay on the verified native images
         env:
           ROAMWATCH_TEST_MONITOR_IMAGE: roamwatch-monitor:native-check
