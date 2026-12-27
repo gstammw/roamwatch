@@ -140,6 +140,117 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(all(b - a >= 20 * probe.MS for a, b in zip(sock.sent, sock.sent[1:])))
         self.assertEqual(results.analysis(results.validate(raw))["lost"], 98)
 
+    def test_absolute_pacing_with_periodic_processing_delay(self):
+        for profile, role, duration, check_delay, max_skips in (
+                ("standard", "reference", 120, 100_000, 0),
+                ("standard", "wlan", 120, 11 * probe.MS, 5),
+                ("ft", "wlan", 60, 11 * probe.MS, 10)):
+            with self.subTest(profile=profile, role=role):
+                clock = Clock()
+                run = ticket(clock, profile, duration)
+                window = probe.Window(run, clock.mono, clock.utc)
+                anchors = probe.ClockAnchors("b" * 36, clock.mono, clock.utc, clock.mono)
+
+                echo = probe.Echo(run, window)
+
+                class Sink:
+                    def send(self, data):
+                        self_outer.assertIsNotNone(echo.reply(data, (getattr(run, role), 12345)))
+
+                self_outer = self
+
+                def check():
+                    clock.now += check_delay
+                    return True
+
+                def poll(_readers, _writers, _errors, timeout):
+                    clock.now += max(1, round(timeout * probe.SECOND) + 200_000)
+                    return [], [], []
+
+                raw = probe.sample(run, role, window, Sink(), check, Terminal(), anchors, 100, 1000,
+                                   poll=poll, nonce_source=lambda _: b"abcdefgh")
+                summary = results.analysis(results.validate(raw))
+                self.assertEqual(raw["stop"], "deadline")
+                self.assertEqual(summary["scheduled"], (duration - 1) * probe.SECOND // probe.cadence(profile, role))
+                self.assertLessEqual(summary["skipped"], max_skips, summary)
+                self.assertEqual(raw["binding_checks"]["max_ns"], check_delay)
+                self.assertGreater(raw["binding_checks"]["count"], 0)
+
+    def test_pacer_bounds_compression_and_rolling_quota(self):
+        step = 50 * probe.MS
+        pacer = probe.SendPacer(step)
+        start = 10 * probe.SECOND
+        pacer.record(start + 40 * probe.MS)
+        self.assertEqual(pacer.ready(start + step), start + 65 * probe.MS)
+        for seq in range(1, 20):
+            due = start + seq * step
+            pacer.record(pacer.ready(due))
+        self.assertEqual(pacer.ready(start + probe.SECOND), start + probe.SECOND + 40 * probe.MS)
+
+    def test_report_versions_validate_distinct_pacing_rules(self):
+        raw = calibrated_run("wlan")
+        results.validate(raw)
+        short = dict(raw, samples=[row[:] for row in raw["samples"][:3]])
+        short["samples"][0][1] += 5 * probe.MS
+        short["samples"][0][2] += 5 * probe.MS
+        with self.assertRaises(ValueError):
+            results.validate(short)
+        short.update(version=2, binding_checks=dict(count=1, total_ns=11, max_ns=11))
+        results.validate(short)
+        too_close = dict(short, samples=[row[:] for row in short["samples"]])
+        too_close["samples"][0][1] += 10 * probe.MS
+        too_close["samples"][0][2] += 10 * probe.MS
+        with self.assertRaises(ValueError):
+            results.validate(too_close)
+        rolling = dict(raw, version=2, binding_checks=short["binding_checks"],
+                       samples=[row[:] for row in raw["samples"]])
+        rolling["samples"][0][1] += 5 * probe.MS
+        rolling["samples"][0][2] += 5 * probe.MS
+        with self.assertRaises(ValueError):
+            results.validate(rolling)
+        with self.assertRaises(ValueError):
+            results.validate(dict(short, binding_checks=dict(count=0, total_ns=11, max_ns=11)))
+        partial = calibrated_run("wlan", lost_ms=1001)
+        partial.update(version=2, binding_checks=short["binding_checks"])
+        results.validate(partial)
+        partial["samples"][-1][1] = partial["start_ns"] + partial["duration"] * probe.SECOND - 1001 * probe.MS
+        partial["samples"][-1][2] = partial["samples"][-1][1]
+        with self.assertRaises(ValueError):
+            results.validate(partial)
+
+    def test_reflector_counts_early_rate_and_replay_rejections(self):
+        clock = Clock()
+        run = ticket(clock)
+        window = probe.Window(run, clock.mono, clock.utc)
+        echo = probe.Echo(run, window)
+        peer = (run.wlan, 12220)
+        packet = run.packet("wlan", 0, 0, b"abcdefgh")
+        clock.now -= 1
+        self.assertIsNone(echo.reply(packet, peer))
+        clock.now += 1
+        self.assertIsNotNone(echo.reply(packet, peer))
+        clock.now += 20 * probe.MS
+        self.assertIsNone(echo.reply(packet, peer))
+        for seq in range(1, 50):
+            clock.now = window.start + seq * 20 * probe.MS
+            self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 50, b"abcdefgh"), peer))
+        self.assertEqual(echo.counts["before_start"], 1)
+        self.assertEqual(echo.counts["rate_limited"], 1)
+        self.assertEqual(echo.counts["replay"], 1)
+        self.assertEqual(echo.counts["accepted"], 50)
+        self.assertEqual(echo.counts["received"], 53)
+
+    def test_invalid_binding_still_stops_before_transmission(self):
+        clock = Clock()
+        run = ticket(clock)
+        window = probe.Window(run, clock.mono, clock.utc)
+        anchors = probe.ClockAnchors("b" * 36, clock.mono, clock.utc, clock.mono)
+        raw = probe.sample(run, "wlan", window, None, lambda: False, Terminal(), anchors, 100, 1000)
+        self.assertEqual(raw["stop"], "binding")
+        self.assertEqual(raw["samples"], [])
+        self.assertEqual(raw["binding_checks"]["count"], 1)
+
     def test_caps_and_separate_ft_reference_cadence(self):
         clock = Clock()
         for profile, duration in (("ft", 61), ("standard", 301)):

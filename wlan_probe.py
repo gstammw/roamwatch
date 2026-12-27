@@ -38,6 +38,25 @@ def cadence(profile, role):
     return (50 if role == "reference" else PROFILES[profile][0]) * MS
 
 
+class SendPacer:
+    """Absolute slots, bounded compression and a hard rolling-second quota."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.recent = deque(maxlen=SECOND // interval)
+
+    def ready(self, due):
+        earliest = due
+        if self.recent:
+            earliest = max(earliest, self.recent[-1] + self.interval // 2)
+        if len(self.recent) == self.recent.maxlen:
+            earliest = max(earliest, self.recent[0] + SECOND)
+        return earliest
+
+    def record(self, sent):
+        self.recent.append(sent)
+
+
 def checked_int(value, low, high):
     if type(value) is not int or not low <= value <= high:
         raise ValueError("Invalid integer in measurement data")
@@ -192,11 +211,25 @@ class Echo:
         self.recent = {role: deque() for role in ROLES}
         self.credit = {role: (window.start, 0) for role in ROLES}
         self.peers = {}
+        self.counts = dict(received=0, wrong_source=0, before_start=0, after_end=0,
+                           wrong_peer=0, rate_limited=0, invalid=0, replay=0,
+                           accepted=0, replied=0, send_blocked=0)
 
     def reply(self, packet, source):
         now = self.window.clock()
         role = self.sources.get(source[0])
-        if role is None or source != self.peers.get(role, source) or now < self.window.start or not self.window.available():
+        self.counts["received"] += 1
+        if role is None:
+            self.counts["wrong_source"] += 1
+            return None
+        if source != self.peers.get(role, source):
+            self.counts["wrong_peer"] += 1
+            return None
+        if now < self.window.start:
+            self.counts["before_start"] += 1
+            return None
+        if not self.window.available():
+            self.counts["after_end"] += 1
             return None
         interval = cadence(self.ticket.profile, role)
         history = self.recent[role]
@@ -206,17 +239,21 @@ class Echo:
         # Allow small arrival-time compression while keeping a hard sliding-second cap.
         credit = min(interval, credit + now - previous - interval)
         if len(history) >= SECOND // interval or credit < -interval:
+            self.counts["rate_limited"] += 1
             return None
         decoded = self.ticket.decode(packet, role, 0)
         if decoded is None:
+            self.counts["invalid"] += 1
             return None
         sequence, nonce = decoded
         if sequence in self.used[role]:
+            self.counts["replay"] += 1
             return None
         self.peers[role] = source
         self.used[role].add(sequence)
         history.append(now)
         self.credit[role] = now, credit
+        self.counts["accepted"] += 1
         return self.ticket.packet(role, 1, sequence, nonce)
 
 
@@ -325,8 +362,10 @@ def reflect(ticket, window, interface, control):
                 if response is not None and window.available() and not control.stopped:
                     try:
                         sock.sendto(response, peer)
+                        echo.counts["replied"] += 1
                     except BlockingIOError:
-                        pass
+                        echo.counts["send_blocked"] += 1
+    print("ROAMWATCH_REFLECTOR " + json.dumps(echo.counts, sort_keys=True), flush=True)
 
 
 def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_ms, calibration=None,
@@ -335,7 +374,9 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
     attempts, nonces = [], {}
     duplicates = reordered = 0
     received_top = -1
-    marker = last_sent = None
+    marker = None
+    pacer = SendPacer(interval)
+    binding_checks = dict(count=0, total_ns=0, max_ns=0)
     next_check = window.clock()
     # Reserve time to observe the last request without extending the local deadline.
     send_end = window.end - loss
@@ -346,19 +387,25 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
             stop = "operator" if control.stopped else "foreground" if not control.active() else "suspend"
             break
         if now >= next_check:
-            if not check():
+            check_start = window.clock()
+            valid = check()
+            now = window.clock()
+            elapsed = now - check_start
+            binding_checks["count"] += 1
+            binding_checks["total_ns"] += elapsed
+            binding_checks["max_ns"] = max(binding_checks["max_ns"], elapsed)
+            if not valid:
                 stop = "binding"
                 break
-            now = window.clock()
             next_check = now + 100 * MS
         if not anchors.anchors or now - anchors.anchors[-1]["mono_ns"] >= SECOND:
             anchors.capture()
         due = window.start + len(attempts) * interval
         if due < send_end and due <= now:
-            while due + interval <= now and due < send_end:
+            while due < send_end and min(due + interval, send_end) <= now:
                 attempts.append([due, None, None])
                 due += interval
-            ready = max(due, last_sent + interval if last_sent is not None else due) if due < send_end else window.end
+            ready = pacer.ready(due) if due < send_end else window.end
             if ready <= now and now < send_end and window.available() and not control.stopped and control.active():
                 sequence = len(attempts)
                 nonce = nonce_source(8)
@@ -373,11 +420,12 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
                     break
                 attempts.append([due, sent_at, None])
                 nonces[sequence] = nonce
-                last_sent = sent_at
+                pacer.record(sent_at)
                 continue
         else:
             ready = due if due < send_end else window.end
-        future = min(max(now, ready), next_check, window.end)
+        slot_end = min(due + interval, send_end) if due < send_end else window.end
+        future = min(max(now, ready), next_check, slot_end, window.end)
         try:
             readable = poll([sock, sys.stdin], [], [], min(0.02, (future - now) / SECOND))[0]
             if sys.stdin in readable:
@@ -409,7 +457,8 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
             break
     ended = min(window.clock(), window.end)
     anchors.capture()
-    return {"version": 1, "session": ticket.session, "role": role, "profile": ticket.profile,
+    return {"version": 2, "session": ticket.session, "role": role, "profile": ticket.profile,
+            "binding_checks": binding_checks,
             "duration": ticket.duration, "start_ns": window.start, "ended_ns": ended, "marker_ns": marker,
             "boot": anchors.boot, "capture": "linux-boottime-userspace", "anchors": anchors.anchors,
             "calibration": calibration, "useful_ms": useful_ms, "lost_ms": lost_ms, "stop": stop,

@@ -34,8 +34,11 @@ def validate(report):
     expected = {"version", "session", "role", "profile", "duration", "start_ns", "ended_ns", "marker_ns",
                 "boot", "capture", "anchors", "calibration", "useful_ms", "lost_ms", "stop",
                 "duplicates", "reordered", "samples"}
-    if (not isinstance(report, dict) or set(report) != expected or type(report["version"]) is not int
-            or report["version"] != 1 or report["role"] not in ROLES or report["profile"] not in PROFILES
+    version = report.get("version") if isinstance(report, dict) else None
+    if version == 2:
+        expected.add("binding_checks")
+    if (not isinstance(report, dict) or set(report) != expected or type(version) is not int
+            or version not in (1, 2) or report["role"] not in ROLES or report["profile"] not in PROFILES
             or report["stop"] not in STOP_REASONS or report["capture"] != "linux-boottime-userspace"
             or not isinstance(report["boot"], str) or not re.fullmatch(r"[a-f0-9-]{36}", report["boot"])):
         raise ValueError("Invalid measurement report")
@@ -65,10 +68,22 @@ def validate(report):
         prior_mono, prior_epoch = anchor["mono_ns"], anchor["epoch"]
     if report["calibration"] is not None:
         validate_calibration(report["calibration"], report["boot"])
+    if version == 2:
+        checks = report["binding_checks"]
+        if not isinstance(checks, dict) or set(checks) != {"count", "total_ns", "max_ns"}:
+            raise ValueError("Invalid binding check statistics")
+        count = checked_int(checks["count"], 0, MAX_INTEGER)
+        total = checked_int(checks["total_ns"], 0, MAX_INTEGER)
+        maximum = checked_int(checks["max_ns"], 0, total)
+        if total > count * maximum:
+            raise ValueError("Inconsistent binding check statistics")
     rows = report["samples"]
     if not isinstance(rows, list) or len(rows) > duration // step:
         raise ValueError("Invalid measurement sample count")
     prior_sent = None
+    recent = []
+    limit = SECOND // step
+    gap = step if version == 1 else step // 2
     for sequence, row in enumerate(rows):
         if not isinstance(row, list) or len(row) != 3:
             raise ValueError("Invalid measurement sample")
@@ -76,8 +91,15 @@ def validate(report):
         checked_int(due, start + sequence * step, start + sequence * step)
         checked_int(due, 0, min(end, start + duration - loss - 1))
         if sent is not None:
-            checked_int(sent, max(due, (prior_sent + step) if prior_sent is not None else due),
-                        min(end, due + step - 1))
+            earliest = max(due, (prior_sent + gap) if prior_sent is not None else due)
+            if version == 2 and len(recent) >= limit:
+                earliest = max(earliest, recent[-limit] + SECOND)
+            latest = min(end, due + step - 1)
+            if version == 2:
+                latest = min(latest, start + duration - loss - 1)
+            checked_int(sent, earliest, latest)
+            if version == 2:
+                recent.append(sent)
             prior_sent = sent
         if received is not None:
             if sent is None:
@@ -295,7 +317,8 @@ def analysis(report):
         for side in ("before", "after"):
             example[side + "_utc_ns"] = at(report, example.pop(side + "_ns"))["utc_interval_ns"]
     measured = len(rows) - skipped
-    return {"role": report["role"], "profile": report["profile"], "duration_s": report["duration"],
+    return {**({"binding_checks": report["binding_checks"]} if report["version"] == 2 else {}),
+            "role": report["role"], "profile": report["profile"], "duration_s": report["duration"],
             "stop": report["stop"], "boot": report["boot"], "capture": report["capture"],
             "clock_epochs": len({anchor["epoch"] for anchor in report["anchors"]}),
             "start": start_stamp, "end": at(report, end),
