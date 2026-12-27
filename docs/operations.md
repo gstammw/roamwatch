@@ -1,5 +1,9 @@
 # Operations
 
+## Raspberry Pi and resource limits
+
+Use a native 64-bit OS and Docker Engine >= 28.1/API >= 1.49 for the Compose observer profile. On Raspberry Pi kernels the memory cgroup may be disabled even though cgroup v2 is mounted. Inspect `/sys/fs/cgroup/cgroup.controllers` and Docker warnings before deployment. If the effective boot command line disables the memory controller, the tested Raspberry Pi kernel 6.18.70-v8+ accepts `cgroup_enable=memory` appended to the existing single-line `/boot/firmware/cmdline.txt`. Back up that file, preserve all other parameters, and reboot in an approved maintenance window. Verify the memory controller and actual container cgroup memory/PID limits; do not accept silently discarded limits or switch to cgroup v1 as a workaround. Other host/kernel versions may differ. See [physical qualification](multiarch.md#d53-functional-qualification-record). No AP or WLAN configuration change is needed for isolated Docker testing.
+
 ## Upgrade and rollback
 
 Keep the existing Compose project name, SQLite volume, private environment file, configuration and deployment SSH directory. Do not copy the repository's example environment file over local settings. Use a source checkout at the exact candidate revision. Run `docker compose ... config --quiet` with the usual profile flags to validate the effective configuration without displaying credentials.

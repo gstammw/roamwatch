@@ -41,3 +41,22 @@ Record the registry-reported immutable index digest and verify default native pu
 ## D5.3: physical acceptance
 
 Qualify an isolated monitor/observer pair on a Raspberry Pi 4 running a 64-bit OS and on the existing amd64 environment. Test startup, authenticated access, ubus/usteerd, relay, data persistence, backup/restore and rollback; record the exact revision, image IDs/digests, OS and Docker versions. Do not modify production containers or the AP configuration. The WLAN measurement client has already been exercised on ARM64, but that is not proof of the ARM64 container pair. Natural roaming and FT episode coverage remain separate tasks.
+
+### D5.3 functional qualification record
+
+Tested application revision: `0fccdd2ef8c19f65711cd64583421ab2a78bb7c3`. Both native service pairs were built from this source revision using `alpine:latest`, fresh package installation and separate local QA tags. The following results are based on operator-provided host test output; raw host logs and configuration remain private.
+
+| Evidence | ARM64 | AMD64 |
+|---|---|---|
+| Host | Raspberry Pi 4, four cores, Debian 13.8, kernel 6.18.70-v8+, 1.8 GiB usable RAM | Existing x86_64 VM, four vCPUs, Debian 13.8, kernel 6.12.122, 1.9 GiB RAM |
+| Local monitor image ID | `sha256:1f639de605f9a170e057e3ca34694513ffdf3577bc5b5c5e9eac7e23d91805ad` | `sha256:dc9cced58127011bed913372debd51fbc27f1d9a4db4721ffbb327948043c8e3` |
+| Local observer image ID | `sha256:8b73a655ee2873220ece34aca6d3670d8cc7b9424aca714d03ef830f9c60515e` | `sha256:e8592912363f838b7069d8c2ec4be71dc7aa61cd71fb7c0fafd3b377b6a525de` |
+| Native build/runtime package checks | PASS, both images | PASS, both images |
+| Isolated Compose relay fixture | PASS, repeated after enabling memory controller | PASS, Docker 29.10.2/API 1.57, Compose 5.8.1 |
+| Production impact | Temporary test resources removed | Existing production container IDs, running state and start timestamps unchanged |
+
+The initial Raspberry Pi relay test passed functionally but Docker discarded memory limits. The host used cgroup v2 with the memory controller disabled in the effective kernel command line. Adding `cgroup_enable=memory` to the existing Pi boot command line and rebooting enabled the controller. A networkless test confirmed `memory.max=134217728`, `memory.swap.max=0`, `pids.max=32`. The repeated relay fixture passed without memory-limit warnings. No application changes or AP configuration changes were needed.
+
+D5.3.4 on ARM64 verified the actual 512/256 MiB memory limits and 192/176 PID limits, 100 distinct synthetic syslog messages before and after monitor recreation, SQLite quick_check, zero sampled OOM events and zero sampled container swap. Docker stats reported 25.47 MiB for monitor and 14.03 MiB for observer after the moderate 10-message/s test; these are sampled values, not capacity or sustained throughput guarantees. Highest observed cgroup peaks were approximately 30.92/18.79 MiB. Keep the existing limits. D5.3.5 verified the documented cold tar volume backup, archive checksum, restore to a fresh volume, UID/GID 10001, SQLite integrity and preservation of the newer source volume. This was data rollback, not a rollback between different application versions. The existing separately accepted infrastructure Restic recovery QA was not repeated.
+
+D5.3 is functionally qualified for this isolated native-host test scope. The AMD64 comparison covers builds and relay, not a matched resource benchmark or a repeat of the backup test. Local Docker image identifiers above are not approved external registry manifests; no claim of byte-identical packages across platforms or final-release scan coverage is made. Real management-network peer discovery, natural roaming, full FT episode coverage, actual version rollback, exact final staged-pair relay QA and remaining release checklist checks remain separate. The two High SQLite CVEs (CVE-2026-154739 and CVE-2026-154740) remain release blockers until the official Alpine correction and the existing security gates pass. No exception, external image publication or production rollout is approved.
