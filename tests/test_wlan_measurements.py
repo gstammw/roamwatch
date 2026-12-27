@@ -334,6 +334,33 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(echo.reply(run.packet("wlan", 0, 0, b"abcdefgh"), peer))
         self.assertEqual(echo.counts["after_end"], 1)
 
+    def test_synchronous_binding_check_crosses_session_deadline(self):
+        for profile in ("standard", "ft"):
+            for wall_expiry in (False, True):
+                with self.subTest(profile=profile, wall_expiry=wall_expiry):
+                    clock = Clock()
+                    run = ticket(clock, profile, 60)
+                    window = probe.Window(run, clock.mono, clock.utc)
+                    anchors = probe.ClockAnchors("b" * 36, clock.mono, clock.utc, clock.mono)
+                    clock.now = window.end - (probe.SECOND if wall_expiry else probe.MS)
+
+                    def check():
+                        clock.now += 20 * probe.MS
+                        if wall_expiry:
+                            clock.offset += 2 * probe.SECOND
+                        return True
+
+                    def poll(_readers, _writers, _errors, timeout):
+                        self.fail(f"Poll after session expiry, timeout={timeout}")
+
+                    raw = probe.sample(run, "wlan", window, None, check, Terminal(), anchors,
+                                       100, 1000, poll=poll)
+                    self.assertEqual(raw["stop"], "deadline")
+                    self.assertEqual(raw["ended_ns"], min(clock.now, window.end))
+                    self.assertEqual(raw["binding_checks"]["count"], 1)
+                    self.assertEqual(raw["samples"], [])
+                    results.validate(raw)
+
     def test_invalid_binding_still_stops_before_transmission(self):
         clock = Clock()
         run = ticket(clock)

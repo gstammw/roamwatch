@@ -411,6 +411,10 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
                 stop = "binding"
                 break
             next_check = now + 100 * MS
+        # A synchronous interface check may finish after the session deadline.
+        # Do not poll, send, or process another event in an expired session.
+        if not window.available():
+            break
         if not anchors.anchors or now - anchors.anchors[-1]["mono_ns"] >= SECOND:
             anchors.capture()
         due = window.start + len(attempts) * interval
@@ -440,7 +444,10 @@ def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_
         slot_end = min(due + interval, send_end) if due < send_end else window.end
         future = min(max(now, ready), next_check, slot_end, window.end)
         try:
-            readable = poll([sock, sys.stdin], [], [], min(0.02, (future - now) / SECOND))[0]
+            if not window.available():
+                break
+            timeout = max(0.0, min(0.02, (future - window.clock()) / SECOND))
+            readable = poll([sock, sys.stdin], [], [], timeout)[0]
             if sys.stdin in readable:
                 command = os.read(sys.stdin.fileno(), 4096)
                 if not command:
