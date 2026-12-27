@@ -312,3 +312,24 @@ jobs:
                   summary.write('\n')
           raise SystemExit(int(bool(blocking_rows)))
           PY
+      - name: Export verified image to a runner-local OCI archive
+        if: success()
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          set -eu
+          sudo apt-get update && sudo apt-get install -y skopeo
+          test "$(cat source-commit.txt)" = "$GITHUB_SHA"
+          test "$(cat platform.txt)" = "linux/$ARCH"
+          test "$STAGED_IMAGE" = "$(cat image-ref.txt)"
+          sh scripts/export-staged-oci.sh "$STAGED_IMAGE" "$ARCH" staged-manifest.json "$RUNNER_TEMP/roamwatch-approved-local.tar"
+          sha256sum "$RUNNER_TEMP/roamwatch-approved-local.tar" | cut -d ' ' -f1
+          echo "PASS: runner-local export after severity gate; no archive upload"
+      - name: Remove temporary registry and local archive
+        if: always()
+        run: |
+          set -eu
+          rm -f "$RUNNER_TEMP/roamwatch-approved-local.tar"
+          if [ -n "${STAGED_REGISTRY_ID:-}" ]; then
+            docker rm -f "$STAGED_REGISTRY_ID"
+          fi

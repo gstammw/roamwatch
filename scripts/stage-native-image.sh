@@ -11,10 +11,13 @@ test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
 work=$(mktemp -d "$RUNNER_TEMP/roamwatch-stage.XXXXXXXX")
 registry=
 builder=
+retain_registry=0
 cleanup() {
     status=$?
     if [ -n "$builder" ]; then docker buildx rm "$builder" >/dev/null 2>&1 || true; fi
-    if [ -n "$registry" ]; then docker rm -f "$registry" >/dev/null 2>&1 || true; fi
+    if [ -n "$registry" ] && { [ "$status" -ne 0 ] || [ "$retain_registry" -ne 1 ]; }; then
+        docker rm -f "$registry" >/dev/null 2>&1 || true
+    fi
     rm -rf "$work"
     return "$status"
 }
@@ -77,5 +80,7 @@ printf '%s\n' "$config" > image-id.txt
 printf '%s\n' "$image" > image-ref.txt
 printf '%s\n' "linux/$ARCH" > platform.txt
 printf '%s\n' "$GITHUB_SHA" > source-commit.txt
-# Keep the verified image in the local daemon; no registry is needed for the scan.
-printf 'STAGED_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+# Retain the loopback registry until the same job has finished scanning and exporting.
+# The workflow always removes it, including on a failed severity gate.
+printf 'STAGED_IMAGE=%s\nSTAGED_REGISTRY_ID=%s\n' "$image" "$registry" >> "$GITHUB_ENV"
+retain_registry=1

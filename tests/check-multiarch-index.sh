@@ -71,10 +71,7 @@ skopeo --version > multiarch-evidence/fixture-skopeo.txt
 for arch in amd64 arm64; do
     digest=$(cat "$work/$arch.digest")
     archive="oci-archive:$work/$arch.tar:staged"
-    skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
-        --src-tls-verify=false "docker://$repo@$digest" "$archive"
-    skopeo --override-os linux --override-arch "$arch" inspect --raw "$archive" > "$work/$arch.archive.json"
-    cmp "$work/$arch.json" "$work/$arch.archive.json"
+    sh scripts/export-staged-oci.sh "$repo@$digest" "$arch" "$work/$arch.json" "$work/$arch.tar"
     skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
         --dest-tls-verify=false "$archive" "docker://$destination:$arch"
     curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
@@ -83,6 +80,17 @@ for arch in amd64 arm64; do
     test "sha256:$(sha256sum "$work/$arch.transferred.json" | cut -d ' ' -f1)" = "$digest"
     printf 'PASS: OCI archive transfer preserved linux/%s %s\n' "$arch" "$digest"
 done
+# A mismatched digest and a non-loopback source must fail before copying.
+if sh scripts/export-staged-oci.sh "$repo@$(cat "$work/amd64.digest")" amd64 "$work/arm64.json" "$work/rejected.tar"; then
+    echo "Mismatched archive source accepted" >&2
+    exit 1
+fi
+if sh scripts/export-staged-oci.sh "example.invalid/fixture@$(cat "$work/amd64.digest")" amd64 "$work/amd64.json" "$work/rejected.tar"; then
+    echo "Non-loopback archive source accepted" >&2
+    exit 1
+fi
+test ! -e "$work/rejected.tar"
+printf 'PASS: invalid archive sources rejected\n'
 repo="$destination"
 amd64=$(cat "$work/amd64.digest")
 arm64=$(cat "$work/arm64.digest")
