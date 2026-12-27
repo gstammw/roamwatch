@@ -261,6 +261,8 @@ jobs:
       - name: Install standard OCI copy tool
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - run: sh tests/check-multiarch-index.sh
+      - name: Test read-only GHCR candidate preflight
+        run: python3 tests/check-ghcr-plan.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
