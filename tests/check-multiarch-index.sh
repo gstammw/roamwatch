@@ -32,7 +32,7 @@ curl --noproxy '*' -fsS "http://$address/v2/" >/dev/null
 # The classic Docker driver exports via the daemon and may convert OCI to
 # Docker schema 2. Use the standard containerized BuildKit registry exporter.
 # HTTP is enabled only for the disposable loopback fixture registry.
-builder="roamwatch-index-$"
+builder="roamwatch-index-$$"
 printf '[registry."%s"]\n  http = true\n' "$address" > "$work/buildkit.toml"
 docker buildx create --name "$builder" --driver docker-container \
     --driver-opt network=host --buildkitd-config "$work/buildkit.toml"
