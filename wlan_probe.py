@@ -209,51 +209,61 @@ class Echo:
         self.sources = {ticket.wlan: "wlan", ticket.reference: "reference"}
         self.used = {role: set() for role in ROLES}
         self.recent = {role: deque() for role in ROLES}
-        self.credit = {role: (window.start, 0) for role in ROLES}
+        # The sender enforces its exact rolling quota. Arrival times can be
+        # compressed by transport jitter. Bound that tolerance independently:
+        # three immediate replies at most, nominal token refill, and +2 in
+        # any rolling second. Ticket sequence limits still bound the session.
+        self.credit = {role: (window.start, 3 * cadence(ticket.profile, role)) for role in ROLES}
         self.peers = {}
         self.counts = dict(received=0, wrong_source=0, before_start=0, after_end=0,
                            wrong_peer=0, rate_limited=0, invalid=0, replay=0,
-                           accepted=0, replied=0, send_blocked=0)
+                           accepted=0, replied=0, send_blocked=0, reply_cancelled=0)
+
+        self.by_role = {role: dict.fromkeys(self.counts, 0) for role in ROLES}
+
+    def count(self, name, role):
+        self.counts[name] += 1
+        if role in self.by_role:
+            self.by_role[role][name] += 1
 
     def reply(self, packet, source):
         now = self.window.clock()
         role = self.sources.get(source[0])
-        self.counts["received"] += 1
+        self.count("received", role)
         if role is None:
-            self.counts["wrong_source"] += 1
+            self.count("wrong_source", role)
             return None
         if source != self.peers.get(role, source):
-            self.counts["wrong_peer"] += 1
+            self.count("wrong_peer", role)
             return None
         if now < self.window.start:
-            self.counts["before_start"] += 1
+            self.count("before_start", role)
             return None
         if not self.window.available():
-            self.counts["after_end"] += 1
+            self.count("after_end", role)
             return None
         interval = cadence(self.ticket.profile, role)
         history = self.recent[role]
         while history and history[0] <= now - SECOND:
             history.popleft()
         previous, credit = self.credit[role]
-        # Allow small arrival-time compression while keeping a hard sliding-second cap.
-        credit = min(interval, credit + now - previous - interval)
-        if len(history) >= SECOND // interval or credit < -interval:
-            self.counts["rate_limited"] += 1
+        credit = min(3 * interval, credit + now - previous)
+        if len(history) >= SECOND // interval + 2 or credit < interval:
+            self.count("rate_limited", role)
             return None
         decoded = self.ticket.decode(packet, role, 0)
         if decoded is None:
-            self.counts["invalid"] += 1
+            self.count("invalid", role)
             return None
         sequence, nonce = decoded
         if sequence in self.used[role]:
-            self.counts["replay"] += 1
+            self.count("replay", role)
             return None
         self.peers[role] = source
         self.used[role].add(sequence)
         history.append(now)
-        self.credit[role] = now, credit
-        self.counts["accepted"] += 1
+        self.credit[role] = now, credit - interval
+        self.count("accepted", role)
         return self.ticket.packet(role, 1, sequence, nonce)
 
 
@@ -362,10 +372,13 @@ def reflect(ticket, window, interface, control):
                 if response is not None and window.available() and not control.stopped:
                     try:
                         sock.sendto(response, peer)
-                        echo.counts["replied"] += 1
+                        echo.count("replied", echo.sources.get(peer[0]))
                     except BlockingIOError:
-                        echo.counts["send_blocked"] += 1
-    print("ROAMWATCH_REFLECTOR " + json.dumps(echo.counts, sort_keys=True), flush=True)
+                        echo.count("send_blocked", echo.sources.get(peer[0]))
+                elif response is not None:
+                    echo.count("reply_cancelled", echo.sources.get(peer[0]))
+    print("ROAMWATCH_REFLECTOR " + json.dumps(
+        dict(echo.counts, by_role=echo.by_role), sort_keys=True), flush=True)
 
 
 def sample(ticket, role, window, sock, check, control, anchors, useful_ms, lost_ms, calibration=None,

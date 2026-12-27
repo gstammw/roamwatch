@@ -95,7 +95,10 @@ class ProbeTests(unittest.TestCase):
         for seq in range(1, 50):
             clock.now += 20 * probe.MS
             self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
-        self.assertIsNone(echo.reply(run.packet("wlan", 0, 50, b"abcdefgh"), peer))
+        # Bounded arrival compression allows two extra replies per second.
+        for seq in (50, 51):
+            self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 52, b"abcdefgh"), peer))
         clock.now += 20 * probe.MS
         self.assertIsNone(echo.reply(packet, peer))
         self.assertIsNone(echo.reply(run.packet("wlan", 0, 50, b"abcdefgh"), (run.wlan, 12221)))
@@ -234,12 +237,102 @@ class ProbeTests(unittest.TestCase):
         for seq in range(1, 50):
             clock.now = window.start + seq * 20 * probe.MS
             self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
-        self.assertIsNone(echo.reply(run.packet("wlan", 0, 50, b"abcdefgh"), peer))
+        for seq in (50, 51):
+            self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 52, b"abcdefgh"), peer))
         self.assertEqual(echo.counts["before_start"], 1)
         self.assertEqual(echo.counts["rate_limited"], 1)
         self.assertEqual(echo.counts["replay"], 1)
-        self.assertEqual(echo.counts["accepted"], 50)
-        self.assertEqual(echo.counts["received"], 53)
+        self.assertEqual(echo.counts["accepted"], 52)
+        self.assertEqual(echo.counts["received"], 55)
+        self.assertEqual(echo.by_role["wlan"], echo.counts)
+
+    def test_reflector_rolling_boundary_with_arrival_jitter(self):
+        for profile in ("standard", "ft"):
+            with self.subTest(profile=profile):
+                clock = Clock()
+                run = ticket(clock, profile)
+                window = probe.Window(run, clock.mono, clock.utc)
+                echo = probe.Echo(run, window)
+                step = probe.cadence(profile, "wlan")
+                for seq in range(2 * probe.SECOND // step):
+                    # An 8 ms initial delay creates N+1 arrivals in a rolling
+                    # second at the next boundary despite perfectly paced sends.
+                    clock.now = window.start + seq * step + (8 * probe.MS if seq == 0 else 0)
+                    self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"),
+                                                   (run.wlan, 12220)))
+                self.assertEqual(echo.counts["rate_limited"], 0)
+
+    def test_reflector_end_to_end_pacing_with_arrival_jitter(self):
+        for profile, role, duration, check_delay in (
+                ("standard", "reference", 120, 100_000),
+                ("standard", "wlan", 120, 11 * probe.MS),
+                ("ft", "wlan", 60, 11 * probe.MS)):
+            with self.subTest(profile=profile, role=role):
+                clock = Clock()
+                run = ticket(clock, profile, duration)
+                window = probe.Window(run, clock.mono, clock.utc)
+                anchors = probe.ClockAnchors("b" * 36, clock.mono, clock.utc, clock.mono)
+                packets = []
+
+                class Sink:
+                    def send(self, data):
+                        seq, _ = run.decode(data, role, 0)
+                        jitter = (seq * 7 % 13) * probe.MS
+                        packets.append((clock.now + jitter, data))
+
+                def check():
+                    clock.now += check_delay
+                    return True
+
+                def poll(_readers, _writers, _errors, timeout):
+                    clock.now += max(1, round(timeout * probe.SECOND) + 200_000)
+                    return [], [], []
+
+                raw = probe.sample(run, role, window, Sink(), check, Terminal(), anchors, 100, 1000,
+                                   poll=poll, nonce_source=lambda _: b"abcdefgh")
+                results.validate(raw)
+                clock.now = window.start
+                echo = probe.Echo(run, window)
+                for arrival, data in sorted(packets):
+                    clock.now = arrival
+                    self.assertIsNotNone(echo.reply(data, (getattr(run, role), 12345)))
+                self.assertEqual(echo.counts["accepted"], len(packets))
+                self.assertEqual(echo.counts["rate_limited"], 0)
+
+    def test_reflector_rejects_burst_and_preserves_role_isolation(self):
+        clock = Clock()
+        run = ticket(clock, "standard", 3)
+        window = probe.Window(run, clock.mono, clock.utc)
+        echo = probe.Echo(run, window)
+        for seq in range(30):
+            answer = echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), (run.wlan, 12220))
+            self.assertEqual(answer is not None, seq < 3)
+        self.assertIsNotNone(echo.reply(run.packet("reference", 0, 0, b"abcdefgh"),
+                                       (run.reference, 12221)))
+        self.assertEqual(echo.by_role["wlan"]["rate_limited"], 27)
+        self.assertEqual(echo.by_role["reference"]["rate_limited"], 0)
+        self.assertEqual(echo.counts["accepted"], 4)
+        clock.now += 50 * probe.MS
+        self.assertIsNotNone(echo.reply(run.packet("wlan", 0, 3, b"abcdefgh"),
+                                       (run.wlan, 12220)))
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 4, b"abcdefgh"),
+                                    (run.wlan, 12220)))
+
+    def test_reflector_session_sequence_and_deadline_caps(self):
+        clock = Clock()
+        run = ticket(clock, "standard", 1)
+        window = probe.Window(run, clock.mono, clock.utc)
+        echo = probe.Echo(run, window)
+        peer = (run.wlan, 12220)
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 20, b"abcdefgh"), peer))
+        for seq in range(20):
+            clock.now = window.start + seq * 50 * probe.MS
+            self.assertIsNotNone(echo.reply(run.packet("wlan", 0, seq, b"abcdefgh"), peer))
+        self.assertEqual(echo.counts["accepted"], 20)
+        clock.now = window.end
+        self.assertIsNone(echo.reply(run.packet("wlan", 0, 0, b"abcdefgh"), peer))
+        self.assertEqual(echo.counts["after_end"], 1)
 
     def test_invalid_binding_still_stops_before_transmission(self):
         clock = Clock()
