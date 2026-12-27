@@ -63,6 +63,27 @@ config = json.load(open(sys.argv[1]))
 assert (config["os"], config["architecture"]) == ("linux", sys.argv[2])
 PY
 done
+
+# Exercise digest-preserving transfer through an OCI archive before indexing.
+# Only synthetic images and the disposable loopback registry are involved.
+destination="$address/roamwatch-transfer-fixture"
+skopeo --version > multiarch-evidence/fixture-skopeo.txt
+for arch in amd64 arm64; do
+    digest=$(cat "$work/$arch.digest")
+    archive="oci-archive:$work/$arch.tar:staged"
+    skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
+        --src-tls-verify=false "docker://$repo@$digest" "$archive"
+    skopeo --override-os linux --override-arch "$arch" inspect --raw "$archive" > "$work/$arch.archive.json"
+    cmp "$work/$arch.json" "$work/$arch.archive.json"
+    skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
+        --dest-tls-verify=false "$archive" "docker://$destination:$arch"
+    curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+        "http://$address/v2/roamwatch-transfer-fixture/manifests/$arch" > "$work/$arch.transferred.json"
+    cmp "$work/$arch.json" "$work/$arch.transferred.json"
+    test "sha256:$(sha256sum "$work/$arch.transferred.json" | cut -d ' ' -f1)" = "$digest"
+    printf 'PASS: OCI archive transfer preserved linux/%s %s\n' "$arch" "$digest"
+done
+repo="$destination"
 amd64=$(cat "$work/amd64.digest")
 arm64=$(cat "$work/arm64.digest")
 docker buildx imagetools create --dry-run --tag "$repo:fixture" \
@@ -70,7 +91,7 @@ docker buildx imagetools create --dry-run --tag "$repo:fixture" \
 python3 scripts/check-multiarch-index.py "$work/preview.json" "$amd64" "$arm64"
 docker buildx imagetools create --tag "$repo:fixture" "$repo@$amd64" "$repo@$arm64"
 curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
-    "http://$address/v2/roamwatch-index-fixture/manifests/fixture" > multiarch-evidence/index.json
+    "http://$address/v2/roamwatch-transfer-fixture/manifests/fixture" > multiarch-evidence/index.json
 python3 scripts/check-multiarch-index.py multiarch-evidence/index.json "$amd64" "$arm64"
 index="sha256:$(sha256sum multiarch-evidence/index.json | cut -d ' ' -f1)"
 printf '%s\n' "$index" > multiarch-evidence/index-digest.txt
