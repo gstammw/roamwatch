@@ -2,12 +2,15 @@
 # Run only on a disposable native CI runner. Stage one runtime image locally.
 set -eu
 umask 077
-cd "$(dirname "$0")/.."
-: "${ARCH:?}" "${MACHINE:?}" "${SERVICE:?}" "${DOCKERFILE:?}" "${GITHUB_ENV:?}" "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+: "${ARCH:?}" "${MACHINE:?}" "${SERVICE:?}" "${DOCKERFILE:?}" "${GITHUB_ENV:?}" "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}" "${EVIDENCE_DIR:?}"
 case "$ARCH:$MACHINE" in amd64:x86_64|arm64:aarch64) ;; *) exit 2 ;; esac
 case "$SERVICE:$DOCKERFILE" in monitor:Dockerfile|observer:Dockerfile.observer) ;; *) exit 2 ;; esac
 test "$(uname -m)" = "$MACHINE"
 test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
+case "$EVIDENCE_DIR" in "$root"/native-evidence/"$SERVICE") ;; *) exit 2 ;; esac
+mkdir "$EVIDENCE_DIR"
 work=$(mktemp -d "$RUNNER_TEMP/roamwatch-stage.XXXXXXXX")
 registry=
 builder=
@@ -40,6 +43,7 @@ docker buildx build --builder "$builder" --pull --no-cache --platform "linux/$AR
     --file "$DOCKERFILE" --provenance=false --sbom=false \
     --metadata-file "$work/build.json" --output type=registry,oci-mediatypes=true \
     --tag "$repository:staged" .
+cd "$EVIDENCE_DIR"
 base="http://$address/v2/roamwatch-$SERVICE"
 digest=$(python3 - "$work/build.json" <<'PY'
 import json, re, sys
@@ -74,7 +78,7 @@ docker pull --platform "linux/$ARCH" "$image"
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
 test "$(docker image inspect --format '{{.Id}}' "$image")" = "$config"
 test "$(docker run --rm --network none --entrypoint python "$image" -c 'import platform; print(platform.machine())')" = "$MACHINE"
-sh scripts/check-runtime-packages.sh "$image" "$SERVICE" > package-versions.txt
+sh "$root/scripts/check-runtime-packages.sh" "$image" "$SERVICE" > package-versions.txt
 printf '%s\n' "$digest" > manifest-digest.txt
 printf '%s\n' "$config" > image-id.txt
 printf '%s\n' "$image" > image-ref.txt
@@ -82,5 +86,6 @@ printf '%s\n' "linux/$ARCH" > platform.txt
 printf '%s\n' "$GITHUB_SHA" > source-commit.txt
 # Retain the loopback registry until the same job has finished scanning and exporting.
 # The workflow always removes it, including on a failed severity gate.
-printf 'STAGED_IMAGE=%s\nSTAGED_REGISTRY_ID=%s\n' "$image" "$registry" >> "$GITHUB_ENV"
+prefix=$(printf '%s' "$SERVICE" | tr '[:lower:]' '[:upper:]')
+printf '%s_STAGED_IMAGE=%s\n%s_STAGED_REGISTRY_ID=%s\n' "$prefix" "$image" "$prefix" "$registry" >> "$GITHUB_ENV"
 retain_registry=1

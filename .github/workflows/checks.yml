@@ -74,7 +74,7 @@ jobs:
       - run: sh tests/check-docker-context.sh
 
   compose-relay:
-    needs: source
+    needs: [source, multiarch-index]
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +86,7 @@ jobs:
             runner: ubuntu-24.04-arm
             machine: aarch64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -126,7 +126,8 @@ jobs:
           docker compose version
           dpkg --compare-versions "$(docker version --format '{{.Server.Version}}')" ge 28.1
           dpkg --compare-versions "$(docker version --format '{{.Server.APIVersion}}')" ge 1.49
-      - name: Build and verify both native runtime images
+      - name: Stage and verify both native OCI images
+        id: stage
         env:
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}
@@ -136,27 +137,119 @@ jobs:
           for service in monitor observer; do
             file=Dockerfile
             if [ "$service" = observer ]; then file=Dockerfile.observer; fi
-            image=roamwatch-$service:native-check
-            docker build --pull --no-cache --platform "linux/$ARCH" --file "$file" --tag "$image" .
-            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-            test "$(docker run --rm --network none --entrypoint python "$image" -c 'import platform; print(platform.machine())')" = "$MACHINE"
-            docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image" > "native-evidence/$service-image.txt"
-            sh scripts/check-runtime-packages.sh "$image" "$service" > "native-evidence/$service-packages.txt"
+            SERVICE="$service" DOCKERFILE="$file" EVIDENCE_DIR="$PWD/native-evidence/$service" sh scripts/stage-native-image.sh
           done
           printf '%s\n' "$GITHUB_SHA" > native-evidence/source-commit.txt
           docker version > native-evidence/docker-version.txt
           docker compose version >> native-evidence/docker-version.txt
-      - name: Exercise relay on the verified native images
+      - name: Exercise relay on the exact staged pair
+        id: relay
         env:
-          ROAMWATCH_TEST_MONITOR_IMAGE: roamwatch-monitor:native-check
-          ROAMWATCH_TEST_OBSERVER_IMAGE: roamwatch-observer:native-check
-        run: sh tests/check-compose-relay.sh
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          for service in monitor observer; do
+            dir="native-evidence/$service"
+            image=$(cat "$dir/image-ref.txt")
+            test "$(cat "$dir/source-commit.txt")" = "$GITHUB_SHA"
+            test "$(cat "$dir/platform.txt")" = "linux/$ARCH"
+            test "$(docker image inspect --format '{{.Id}}' "$image")" = "$(cat "$dir/image-id.txt")"
+            test "$image" = "127.0.0.1:${image#127.0.0.1:}"
+            test "${image##*@}" = "$(cat "$dir/manifest-digest.txt")"
+          done
+          test "$MONITOR_STAGED_IMAGE" = "$(cat native-evidence/monitor/image-ref.txt)"
+          test "$OBSERVER_STAGED_IMAGE" = "$(cat native-evidence/observer/image-ref.txt)"
+          ROAMWATCH_TEST_MONITOR_IMAGE="$MONITOR_STAGED_IMAGE" ROAMWATCH_TEST_OBSERVER_IMAGE="$OBSERVER_STAGED_IMAGE" sh tests/check-compose-relay.sh
+          for service in monitor observer; do
+            dir="native-evidence/$service"
+            test "$(docker image inspect --format '{{.Id}}' "$(cat "$dir/image-ref.txt")")" = "$(cat "$dir/image-id.txt")"
+          done
+          printf '%s\n' "$MONITOR_STAGED_IMAGE" "$OBSERVER_STAGED_IMAGE" > native-evidence/relay-pair.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: native-runtime-${{ matrix.arch }}
           path: native-evidence/
           if-no-files-found: warn
+
+      - name: Scan monitor immutable image
+        id: scan_monitor
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && steps.relay.outcome == 'success' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
+        with:
+          image: docker:${{ env.MONITOR_STAGED_IMAGE }}
+          output-format: json
+          output-file: ${{ github.workspace }}/native-evidence/monitor/grype-results.json
+          severity-cutoff: high
+          fail-build: false
+      - name: Preserve monitor raw scan and identity
+        if: ${{ !cancelled() && steps.scan_monitor.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-monitor-${{ matrix.arch }}
+          path: native-evidence/monitor/
+          if-no-files-found: error
+      - name: Enforce monitor image severity threshold
+        id: gate_monitor
+        if: ${{ !cancelled() && steps.scan_monitor.outcome == 'success' }}
+        working-directory: native-evidence/monitor
+        run: python3 ../../scripts/check-image-severity.py
+
+      - name: Scan observer immutable image
+        id: scan_observer
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && steps.relay.outcome == 'success' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
+        with:
+          image: docker:${{ env.OBSERVER_STAGED_IMAGE }}
+          output-format: json
+          output-file: ${{ github.workspace }}/native-evidence/observer/grype-results.json
+          severity-cutoff: high
+          fail-build: false
+      - name: Preserve observer raw scan and identity
+        if: ${{ !cancelled() && steps.scan_observer.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-observer-${{ matrix.arch }}
+          path: native-evidence/observer/
+          if-no-files-found: error
+      - name: Enforce observer image severity threshold
+        id: gate_observer
+        if: ${{ !cancelled() && steps.scan_observer.outcome == 'success' }}
+        working-directory: native-evidence/observer
+        run: python3 ../../scripts/check-image-severity.py
+
+      - name: Require both security gates before export
+        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
+        env:
+          RELAY: ${{ steps.relay.outcome }}
+          MONITOR_GATE: ${{ steps.gate_monitor.outcome }}
+          OBSERVER_GATE: ${{ steps.gate_observer.outcome }}
+        run: |
+          set -eu
+          test "$RELAY" = success
+          test "$MONITOR_GATE" = success
+          test "$OBSERVER_GATE" = success
+      - name: Export verified pair to runner-local OCI archives
+        if: ${{ success() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          sudo apt-get update && sudo apt-get install -y skopeo
+          for service in monitor observer; do
+            dir="native-evidence/$service"
+            sh scripts/export-staged-oci.sh "$(cat "$dir/image-ref.txt")" "$ARCH" "$dir/staged-manifest.json" "$RUNNER_TEMP/roamwatch-$service-approved-local.tar"
+            sha256sum "$RUNNER_TEMP/roamwatch-$service-approved-local.tar" | cut -d ' ' -f1
+          done
+          echo "PASS: runner-local pair export after both severity gates; no archive upload"
+      - name: Remove temporary registries and local archives
+        if: always()
+        run: |
+          set -eu
+          rm -f "$RUNNER_TEMP/roamwatch-monitor-approved-local.tar" "$RUNNER_TEMP/roamwatch-observer-approved-local.tar"
+          for registry in "${MONITOR_STAGED_REGISTRY_ID:-}" "${OBSERVER_STAGED_REGISTRY_ID:-}"; do
+            if [ -n "$registry" ]; then docker rm -f "$registry"; fi
+          done
 
   multiarch-index:
     runs-on: ubuntu-24.04
@@ -174,162 +267,3 @@ jobs:
           name: multiarch-index-fixture
           path: multiarch-evidence/
           if-no-files-found: warn
-
-  images:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    needs: [source, compose-relay, multiarch-index]
-    runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - arch: amd64
-            runner: ubuntu-24.04
-            machine: x86_64
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            machine: aarch64
-        service: [monitor, observer]
-        include:
-          - service: monitor
-            dockerfile: Dockerfile
-          - service: observer
-            dockerfile: Dockerfile.observer
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Verify native runner and Docker daemon
-        env:
-          MACHINE: ${{ matrix.platform.machine }}
-        run: |
-          test "$(uname -m)" = "$MACHINE"
-          test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
-      - name: Build native OCI image and verify immutable manifest
-        run: sh scripts/stage-native-image.sh
-        env:
-          ARCH: ${{ matrix.platform.arch }}
-          MACHINE: ${{ matrix.platform.machine }}
-          DOCKERFILE: ${{ matrix.dockerfile }}
-          SERVICE: ${{ matrix.service }}
-      - uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
-        with:
-          image: docker:${{ env.STAGED_IMAGE }}
-          output-format: json
-          output-file: grype-results.json
-          severity-cutoff: high
-          fail-build: false
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: grype-${{ matrix.service }}-${{ matrix.platform.arch }}
-          path: |
-            grype-results.json
-            image-id.txt
-            package-versions.txt
-            source-commit.txt
-            platform.txt
-            staged-manifest.json
-            staged-config.json
-            manifest-digest.txt
-            image-ref.txt
-          if-no-files-found: error
-      - name: Enforce image severity threshold
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from collections import Counter
-          from pathlib import Path
-
-          report = json.loads(Path('grype-results.json').read_text())
-          image_id = Path('image-id.txt').read_text().strip()
-          # A containerd-backed image store can use the manifest digest
-          # as Docker's image ID. Grype reports the config digest separately.
-          target = report['source']['target']
-          digests = {target['imageID'], target.get('manifestDigest')}
-          digests.update(ref.rsplit('@', 1)[-1] for ref in target.get('repoDigests', []))
-          if image_id not in digests or not isinstance(report['matches'], list):
-              raise SystemExit('Scan does not describe the built image')
-          # Require the immutable manifest digest AND its bound config ID.
-          manifest_digest = Path('manifest-digest.txt').read_text().strip()
-          image_ref = Path('image-ref.txt').read_text().strip()
-          manifest_bytes = Path('staged-manifest.json').read_bytes()
-          config_bytes = Path('staged-config.json').read_bytes()
-          def digest(data):
-              return 'sha256:' + hashlib.sha256(data).hexdigest()
-          if (digest(manifest_bytes) != manifest_digest
-                  or json.loads(manifest_bytes)['config']['digest'] != image_id
-                  or digest(config_bytes) != image_id
-                  or not image_ref.endswith('@' + manifest_digest)
-                  or target['imageID'] != image_id
-                  or manifest_digest not in digests):
-              raise SystemExit('Scan is not linked to the exact staged OCI manifest and config')
-          config = json.loads(config_bytes)
-          if Path('platform.txt').read_text().strip() != config['os'] + '/' + config['architecture']:
-              raise SystemExit('Staged platform evidence mismatch')
-          print('Verified staged OCI manifest:', manifest_digest)
-          matches = report['matches']
-          counts = Counter(match['vulnerability']['severity'].lower() for match in matches)
-          print('Severity counts:', dict(sorted(counts.items())))
-
-          # Keep the raw artifact. These exceptions are limited to the exact
-          # Alpine package revisions reviewed in docs/image-cve-triage.md.
-          reviewed = {
-              ('CVE-2026-119586', 'sqlite-libs', '3.54.1-r0'): 'SQLite CLI absent (verified during build)',
-              **{
-                  ('CVE-2026-38754', name, '1.38.0-r9'): 'Fix included in Alpine BusyBox package'
-                  for name in ('busybox', 'busybox-binsh', 'ssl_client')
-              },
-          }
-          distro = report.get('distro', {})
-          alpine_trial = distro.get('name') == 'alpine' and distro.get('version', '').split('.')[:2] == ['3', '25']
-          reviewed_rows = set()
-          blocking_rows = set()
-          for match in matches:
-              vulnerability, package = match['vulnerability'], match['artifact']
-              severity = vulnerability['severity'].lower()
-              if severity not in ('high', 'critical'):
-                  continue
-              key = (vulnerability['id'], package['name'], package['version'])
-              if alpine_trial and package['type'] == 'apk' and vulnerability['namespace'] == 'nvd:cpe' and severity == 'high':
-                  reason = reviewed.get(key)
-                  if reason:
-                      reviewed_rows.add((*key, reason))
-                      continue
-              blocking_rows.add((*key, severity))
-
-          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
-              summary.write('## Image vulnerability review\n\n')
-              summary.write('The raw Grype report is available in the workflow artifacts.\n\n')
-              for title, rows in (('Documented exceptions', reviewed_rows), ('Release blockers', blocking_rows)):
-                  summary.write(f'### {title}\n\n')
-                  for cve, name, version, status in sorted(rows):
-                      summary.write(f'- `{cve}` · `{name}` `{version}` · {status}\n')
-                  if not rows:
-                      summary.write('None.\n')
-                  summary.write('\n')
-          raise SystemExit(int(bool(blocking_rows)))
-          PY
-      - name: Export verified image to a runner-local OCI archive
-        if: success()
-        env:
-          ARCH: ${{ matrix.platform.arch }}
-        run: |
-          set -eu
-          sudo apt-get update && sudo apt-get install -y skopeo
-          test "$(cat source-commit.txt)" = "$GITHUB_SHA"
-          test "$(cat platform.txt)" = "linux/$ARCH"
-          test "$STAGED_IMAGE" = "$(cat image-ref.txt)"
-          sh scripts/export-staged-oci.sh "$STAGED_IMAGE" "$ARCH" staged-manifest.json "$RUNNER_TEMP/roamwatch-approved-local.tar"
-          sha256sum "$RUNNER_TEMP/roamwatch-approved-local.tar" | cut -d ' ' -f1
-          echo "PASS: runner-local export after severity gate; no archive upload"
-      - name: Remove temporary registry and local archive
-        if: always()
-        run: |
-          set -eu
-          rm -f "$RUNNER_TEMP/roamwatch-approved-local.tar"
-          if [ -n "${STAGED_REGISTRY_ID:-}" ]; then
-            docker rm -f "$STAGED_REGISTRY_ID"
-          fi
