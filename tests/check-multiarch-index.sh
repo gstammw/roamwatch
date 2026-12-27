@@ -1,0 +1,103 @@
+#!/bin/sh
+# Disposable CI registry, synthetic scratch images only. No external publication.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+registry=
+cleanup() {
+    status=$?
+    if [ -n "$registry" ]; then
+        if [ "$status" -ne 0 ]; then docker logs "$registry" >&2 || true; fi
+        docker rm -f "$registry" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir "$work/context"
+mkdir -p multiarch-evidence
+docker pull registry:3
+docker image inspect --format '{{json .RepoDigests}}' registry:3 > multiarch-evidence/fixture-registry.txt
+registry=$(docker run -d --rm -p 127.0.0.1::5000 registry:3)
+address=$(docker port "$registry" 5000/tcp)
+case "$address" in 127.0.0.1:*) ;; *) exit 1 ;; esac
+for attempt in $(seq 1 30); do
+    if curl --noproxy '*' -fsS "http://$address/v2/" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+curl --noproxy '*' -fsS "http://$address/v2/" >/dev/null
+
+repo="$address/roamwatch-index-fixture"
+printf 'FROM scratch\nCOPY fixture /fixture\n' > "$work/context/Dockerfile"
+for arch in amd64 arm64; do
+    printf '%s\n' "$arch" > "$work/context/fixture"
+    # No RUN instructions: the foreign-platform synthetic image needs no emulation.
+    docker buildx build --platform "linux/$arch" --provenance=false --sbom=false \
+        --output type=registry,oci-mediatypes=true --tag "$repo:$arch" "$work/context"
+    curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+        "http://$address/v2/roamwatch-index-fixture/manifests/$arch" > "$work/$arch.json"
+    digest="sha256:$(sha256sum "$work/$arch.json" | cut -d ' ' -f1)"
+    printf '%s\n' "$digest" > "$work/$arch.digest"
+    config=$(python3 - "$work/$arch.json" <<'PY'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+assert manifest["mediaType"] == "application/vnd.oci.image.manifest.v1+json"
+print(manifest["config"]["digest"])
+PY
+    )
+    curl --noproxy '*' -fsS "http://$address/v2/roamwatch-index-fixture/blobs/$config" > "$work/$arch.config"
+    test "sha256:$(sha256sum "$work/$arch.config" | cut -d ' ' -f1)" = "$config"
+    python3 - "$work/$arch.config" "$arch" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1]))
+assert (config["os"], config["architecture"]) == ("linux", sys.argv[2])
+PY
+done
+amd64=$(cat "$work/amd64.digest")
+arm64=$(cat "$work/arm64.digest")
+docker buildx imagetools create --dry-run --tag "$repo:fixture" \
+    "$repo@$amd64" "$repo@$arm64" > "$work/preview.json"
+python3 scripts/check-multiarch-index.py "$work/preview.json" "$amd64" "$arm64"
+docker buildx imagetools create --tag "$repo:fixture" "$repo@$amd64" "$repo@$arm64"
+curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
+    "http://$address/v2/roamwatch-index-fixture/manifests/fixture" > multiarch-evidence/index.json
+python3 scripts/check-multiarch-index.py multiarch-evidence/index.json "$amd64" "$arm64"
+index="sha256:$(sha256sum multiarch-evidence/index.json | cut -d ' ' -f1)"
+printf '%s\n' "$index" > multiarch-evidence/index-digest.txt
+printf 'amd64 %s\narm64 %s\n' "$amd64" "$arm64" > multiarch-evidence/manifest-digests.txt
+# Pull both explicit variants from the same immutable index, checking config identity.
+for arch in amd64 arm64; do
+    docker pull --platform "linux/$arch" "$repo@$index"
+    expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["digest"])' "$work/$arch.json")
+    test "$(docker image inspect --format '{{.Id}}' "$repo@$index")" = "$expected"
+    test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$repo@$index")" = "linux/$arch"
+    container=$(docker create --platform "linux/$arch" "$repo@$index" /not-executed)
+    docker cp "$container:/fixture" "$work/selected"
+    docker rm "$container" >/dev/null
+    test "$(cat "$work/selected")" = "$arch"
+    rm "$work/selected"
+    docker image rm "$repo@$index" >/dev/null
+    printf 'PASS: selected linux/%s from immutable index\n' "$arch"
+done
+# A reversed digest mapping must fail; missing or duplicate descriptors must fail too.
+if python3 scripts/check-multiarch-index.py multiarch-evidence/index.json "$arm64" "$amd64"; then
+    echo 'Reversed platform mapping accepted' >&2
+    exit 1
+fi
+python3 - multiarch-evidence/index.json "$work" <<'PY'
+import copy, json, pathlib, sys
+index = json.load(open(sys.argv[1]))
+for label, descriptors in (("missing", index["manifests"][:1]),
+                           ("duplicate", index["manifests"][:1] * 2),
+                           ("extra", index["manifests"] + index["manifests"][:1])):
+    modified = copy.deepcopy(index)
+    modified["manifests"] = descriptors
+    pathlib.Path(sys.argv[2], label + ".json").write_text(json.dumps(modified))
+PY
+for label in missing duplicate extra; do
+    if python3 scripts/check-multiarch-index.py "$work/$label.json" "$amd64" "$arm64"; then
+        echo "Invalid $label index accepted" >&2
+        exit 1
+    fi
+done
+printf 'PASS: invalid index mappings rejected\n'
