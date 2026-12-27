@@ -5,8 +5,10 @@ umask 077
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 registry=
+builder=
 cleanup() {
     status=$?
+    if [ -n "$builder" ]; then docker buildx rm "$builder" >/dev/null 2>&1 || true; fi
     if [ -n "$registry" ]; then
         if [ "$status" -ne 0 ]; then docker logs "$registry" >&2 || true; fi
         docker rm -f "$registry" >/dev/null 2>&1 || true
@@ -27,12 +29,20 @@ for attempt in $(seq 1 30); do
 done
 curl --noproxy '*' -fsS "http://$address/v2/" >/dev/null
 
+# The classic Docker driver exports via the daemon and may convert OCI to
+# Docker schema 2. Use the standard containerized BuildKit registry exporter.
+# HTTP is enabled only for the disposable loopback fixture registry.
+builder="roamwatch-index-$"
+printf '[registry."%s"]\n  http = true\n' "$address" > "$work/buildkit.toml"
+docker buildx create --name "$builder" --driver docker-container \
+    --driver-opt network=host --buildkitd-config "$work/buildkit.toml"
+docker buildx inspect --builder "$builder" --bootstrap
 repo="$address/roamwatch-index-fixture"
 printf 'FROM scratch\nCOPY fixture /fixture\n' > "$work/context/Dockerfile"
 for arch in amd64 arm64; do
     printf '%s\n' "$arch" > "$work/context/fixture"
     # No RUN instructions: the foreign-platform synthetic image needs no emulation.
-    docker buildx build --platform "linux/$arch" --provenance=false --sbom=false \
+    docker buildx build --builder "$builder" --platform "linux/$arch" --provenance=false --sbom=false \
         --output type=registry,oci-mediatypes=true --tag "$repo:$arch" "$work/context"
     curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
         "http://$address/v2/roamwatch-index-fixture/manifests/$arch" > "$work/$arch.json"
@@ -41,7 +51,7 @@ for arch in amd64 arm64; do
     config=$(python3 - "$work/$arch.json" <<'PY'
 import json, sys
 manifest = json.load(open(sys.argv[1]))
-assert manifest["mediaType"] == "application/vnd.oci.image.manifest.v1+json"
+assert manifest["mediaType"] == "application/vnd.oci.image.manifest.v1+json", manifest["mediaType"]
 print(manifest["config"]["digest"])
 PY
     )
