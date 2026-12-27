@@ -6,9 +6,23 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_commit:
+        description: Exact reviewed public source commit
+        required: true
+        type: string
+      retain_qualified_archives:
+        description: Retain qualified archives only in the private release repository
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+
+env:
+  SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
 
 jobs:
   source:
@@ -25,10 +39,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
+      - name: Validate reusable workflow caller
+        if: ${{ inputs.source_commit != '' }}
+        env:
+          CALLER: ${{ github.repository }}
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REF: ${{ github.ref }}
+        run: |
+          set -eu
+          test "$CALLER" = gstammw/roamwatch-releases
+          test "$PRIVATE_REPO" = true
+          test "$CALLER_EVENT" = workflow_dispatch
+          test "$CALLER_REF" = refs/heads/main
+          printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          repository: ${{ inputs.source_commit != '' && 'gstammw/roamwatch' || github.repository }}
+          ref: ${{ env.SOURCE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify checked-out source identity
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
       - name: Verify native runner and Docker daemon
         env:
           MACHINE: ${{ matrix.machine }}
@@ -88,9 +120,27 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
+      - name: Validate reusable workflow caller
+        if: ${{ inputs.source_commit != '' }}
+        env:
+          CALLER: ${{ github.repository }}
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REF: ${{ github.ref }}
+        run: |
+          set -eu
+          test "$CALLER" = gstammw/roamwatch-releases
+          test "$PRIVATE_REPO" = true
+          test "$CALLER_EVENT" = workflow_dispatch
+          test "$CALLER_REF" = refs/heads/main
+          printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          repository: ${{ inputs.source_commit != '' && 'gstammw/roamwatch' || github.repository }}
+          ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
+      - name: Verify checked-out source identity
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
       - name: Verify native runner and Docker daemon
         env:
           MACHINE: ${{ matrix.machine }}
@@ -139,7 +189,7 @@ jobs:
             if [ "$service" = observer ]; then file=Dockerfile.observer; fi
             SERVICE="$service" DOCKERFILE="$file" EVIDENCE_DIR="$PWD/native-evidence/$service" sh scripts/stage-native-image.sh
           done
-          printf '%s\n' "$GITHUB_SHA" > native-evidence/source-commit.txt
+          printf '%s\n' "$SOURCE_COMMIT" > native-evidence/source-commit.txt
           docker version > native-evidence/docker-version.txt
           docker compose version >> native-evidence/docker-version.txt
       - name: Exercise relay on the exact staged pair
@@ -151,7 +201,7 @@ jobs:
           for service in monitor observer; do
             dir="native-evidence/$service"
             image=$(cat "$dir/image-ref.txt")
-            test "$(cat "$dir/source-commit.txt")" = "$GITHUB_SHA"
+            test "$(cat "$dir/source-commit.txt")" = "$SOURCE_COMMIT"
             test "$(cat "$dir/platform.txt")" = "linux/$ARCH"
             test "$(docker image inspect --format '{{.Id}}' "$image")" = "$(cat "$dir/image-id.txt")"
             test "$image" = "127.0.0.1:${image#127.0.0.1:}"
@@ -242,11 +292,37 @@ jobs:
             sha256sum "$RUNNER_TEMP/roamwatch-$service-approved-local.tar" | cut -d ' ' -f1
           done
           echo "PASS: runner-local pair export after both severity gates; no archive upload"
+      - name: Prepare private qualified archive handoff
+        id: private_handoff
+        if: ${{ success() && inputs.retain_qualified_archives && github.repository == 'gstammw/roamwatch-releases' && github.event.repository.private == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          umask 077
+          dir="$RUNNER_TEMP/roamwatch-handoff"
+          mkdir "$dir" "$dir/archives"
+          cp -a native-evidence "$dir/evidence"
+          for service in monitor observer; do
+            evidence="native-evidence/$service"
+            archive="$RUNNER_TEMP/roamwatch-$service-approved-local.tar"
+            python3 scripts/check-oci-archive.py "$archive" "$(cat "$evidence/manifest-digest.txt")" "$(cat "$evidence/image-id.txt")" "$ARCH"
+            mv "$archive" "$dir/archives/$service-$ARCH.tar"
+          done
+      - name: Retain qualified pair only in private release repository
+        if: ${{ success() && steps.private_handoff.outcome == 'success' && inputs.retain_qualified_archives && github.repository == 'gstammw/roamwatch-releases' && github.event.repository.private == true }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualified-oci-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/roamwatch-handoff/
+          if-no-files-found: error
+          retention-days: 3
       - name: Remove temporary registries and local archives
         if: always()
         run: |
           set -eu
           rm -f "$RUNNER_TEMP/roamwatch-monitor-approved-local.tar" "$RUNNER_TEMP/roamwatch-observer-approved-local.tar"
+          rm -rf "$RUNNER_TEMP/roamwatch-handoff"
           for registry in "${MONITOR_STAGED_REGISTRY_ID:-}" "${OBSERVER_STAGED_REGISTRY_ID:-}"; do
             if [ -n "$registry" ]; then docker rm -f "$registry"; fi
           done
@@ -255,9 +331,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Validate reusable workflow caller
+        if: ${{ inputs.source_commit != '' }}
+        env:
+          CALLER: ${{ github.repository }}
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REF: ${{ github.ref }}
+        run: |
+          set -eu
+          test "$CALLER" = gstammw/roamwatch-releases
+          test "$PRIVATE_REPO" = true
+          test "$CALLER_EVENT" = workflow_dispatch
+          test "$CALLER_REF" = refs/heads/main
+          printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          repository: ${{ inputs.source_commit != '' && 'gstammw/roamwatch' || github.repository }}
+          ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
+      - name: Verify checked-out source identity
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
       - name: Install standard OCI copy tool
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - run: sh tests/check-multiarch-index.sh

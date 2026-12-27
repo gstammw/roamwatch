@@ -4,7 +4,8 @@ set -eu
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-: "${ARCH:?}" "${MACHINE:?}" "${SERVICE:?}" "${DOCKERFILE:?}" "${GITHUB_ENV:?}" "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}" "${EVIDENCE_DIR:?}"
+: "${ARCH:?}" "${MACHINE:?}" "${SERVICE:?}" "${DOCKERFILE:?}" "${GITHUB_ENV:?}" "${RUNNER_TEMP:?}" "${SOURCE_COMMIT:?}" "${EVIDENCE_DIR:?}"
+test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 case "$ARCH:$MACHINE" in amd64:x86_64|arm64:aarch64) ;; *) exit 2 ;; esac
 case "$SERVICE:$DOCKERFILE" in monitor:Dockerfile|observer:Dockerfile.observer) ;; *) exit 2 ;; esac
 test "$(uname -m)" = "$MACHINE"
@@ -83,7 +84,7 @@ printf '%s\n' "$digest" > manifest-digest.txt
 printf '%s\n' "$config" > image-id.txt
 printf '%s\n' "$image" > image-ref.txt
 printf '%s\n' "linux/$ARCH" > platform.txt
-printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+printf '%s\n' "$SOURCE_COMMIT" > source-commit.txt
 # Retain the loopback registry until the same job has finished scanning and exporting.
 # The workflow always removes it, including on a failed severity gate.
 prefix=$(printf '%s' "$SERVICE" | tr '[:lower:]' '[:upper:]')
