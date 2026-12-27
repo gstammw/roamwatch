@@ -204,24 +204,16 @@ jobs:
         run: |
           test "$(uname -m)" = "$MACHINE"
           test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
-      - name: Build and record the runtime image
-        run: |
-          docker build --pull --platform "linux/$ARCH" --file "$DOCKERFILE" --tag "$IMAGE" .
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
-          test "$(docker run --rm --network none --entrypoint python "$IMAGE" -c 'import platform; print(platform.machine())')" = "$MACHINE"
-          printf '%s\n' "linux/$ARCH" > platform.txt
-          docker image inspect --format '{{.Id}}' "$IMAGE" > image-id.txt
-          sh scripts/check-runtime-packages.sh "$IMAGE" "$SERVICE" > package-versions.txt
-          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+      - name: Build native OCI image and verify immutable manifest
+        run: sh scripts/stage-native-image.sh
         env:
           ARCH: ${{ matrix.platform.arch }}
           MACHINE: ${{ matrix.platform.machine }}
           DOCKERFILE: ${{ matrix.dockerfile }}
-          IMAGE: roamwatch-${{ matrix.service }}:check
           SERVICE: ${{ matrix.service }}
       - uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
         with:
-          image: roamwatch-${{ matrix.service }}:check
+          image: docker:${{ env.STAGED_IMAGE }}
           output-format: json
           output-file: grype-results.json
           severity-cutoff: high
@@ -235,10 +227,15 @@ jobs:
             package-versions.txt
             source-commit.txt
             platform.txt
+            staged-manifest.json
+            staged-config.json
+            manifest-digest.txt
+            image-ref.txt
           if-no-files-found: error
       - name: Enforce image severity threshold
         run: |
           python3 - <<'PY'
+          import hashlib
           import json
           import os
           from collections import Counter
@@ -253,6 +250,24 @@ jobs:
           digests.update(ref.rsplit('@', 1)[-1] for ref in target.get('repoDigests', []))
           if image_id not in digests or not isinstance(report['matches'], list):
               raise SystemExit('Scan does not describe the built image')
+          # Require the immutable manifest digest AND its bound config ID.
+          manifest_digest = Path('manifest-digest.txt').read_text().strip()
+          image_ref = Path('image-ref.txt').read_text().strip()
+          manifest_bytes = Path('staged-manifest.json').read_bytes()
+          config_bytes = Path('staged-config.json').read_bytes()
+          def digest(data):
+              return 'sha256:' + hashlib.sha256(data).hexdigest()
+          if (digest(manifest_bytes) != manifest_digest
+                  or json.loads(manifest_bytes)['config']['digest'] != image_id
+                  or digest(config_bytes) != image_id
+                  or not image_ref.endswith('@' + manifest_digest)
+                  or target['imageID'] != image_id
+                  or manifest_digest not in digests):
+              raise SystemExit('Scan is not linked to the exact staged OCI manifest and config')
+          config = json.loads(config_bytes)
+          if Path('platform.txt').read_text().strip() != config['os'] + '/' + config['architecture']:
+              raise SystemExit('Staged platform evidence mismatch')
+          print('Verified staged OCI manifest:', manifest_digest)
           matches = report['matches']
           counts = Counter(match['vulnerability']['severity'].lower() for match in matches)
           print('Severity counts:', dict(sorted(counts.items())))
