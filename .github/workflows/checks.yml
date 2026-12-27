@@ -170,7 +170,29 @@ jobs:
             fi
             sudo apt-get update
             sudo apt-get install -y docker-ce=5:29.10.2-1~ubuntu.24.04~noble docker-ce-cli=5:29.10.2-1~ubuntu.24.04~noble containerd.io docker-buildx-plugin docker-compose-plugin
-            sudo systemctl restart docker
+            # Package installation may race with an automatic daemon restart.
+            # Retry a bounded number of times, but never accept an unavailable daemon.
+            ready=false
+            for attempt in 1 2; do
+              if sudo systemctl restart docker; then
+                for probe in $(seq 1 15); do
+                  if docker info >/dev/null 2>&1; then
+                    ready=true
+                    break
+                  fi
+                  sleep 1
+                done
+              fi
+              if [ "$ready" = true ]; then break; fi
+              echo "Docker restart/readiness attempt $attempt failed" >&2
+              sudo systemctl status docker.service containerd.service --no-pager -l || true
+              sudo journalctl -u docker.service -u containerd.service -n 100 --no-pager || true
+              if [ "$attempt" -eq 1 ]; then
+                sudo systemctl reset-failed docker.service || true
+                sleep 3
+              fi
+            done
+            test "$ready" = true
           fi
           docker version
           docker compose version
