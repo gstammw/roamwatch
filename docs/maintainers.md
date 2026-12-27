@@ -4,6 +4,14 @@ Use a dedicated branch for candidate changes. Run the required source checks, th
 
 For a source archive, use `git archive` of the approved commit or tag and verify the resulting file list. Release notes should give the exact ref, platform evidence, remaining limitations and upgrade notes. Keep database dumps, environments and SSH state out of release artifacts. Preserve the existing release tag until its replacement has been explicitly approved.
 
+## Alpine base image policy
+
+Use the official `alpine:latest` tag in every Alpine build and runtime bootstrap stage. Track the latest stable Alpine release, never Edge. The final images remain shell-free `FROM scratch` images with signed APK packages. For a fresh candidate build, pull the current base and bypass the Docker build cache so that an unchanged base tag cannot hide updated APK packages. CI applies both `--pull` and `--no-cache`; local Compose candidate builds should likewise use `docker compose build --pull --no-cache` with the selected deployment overlays.
+
+A moving base tag is not an immutable release identity. Retain the actual Alpine release and package versions, build logs, image/manifest digests and raw security results. Requalify both native architectures on new Alpine versions; never extend version-specific CVE exceptions to another distribution release automatically. Promote only the exact scanned image manifests, not a rebuild from the moving tag. No automatic production update or release approval follows from an updated Alpine base.
+
+Decision 2026-12-27: wait for the official Alpine SQLite security update covering both outstanding High findings. No custom SQLite rebuild, distribution switch or new CVE exception. The release remains blocked until official corrected packages are present and the existing QA and security gates pass.
+
 ## GitHub security settings
 
 Complete these with a repository administrator before announcing the release.

@@ -137,7 +137,7 @@ jobs:
             file=Dockerfile
             if [ "$service" = observer ]; then file=Dockerfile.observer; fi
             image=roamwatch-$service:native-check
-            docker build --pull --platform "linux/$ARCH" --file "$file" --tag "$image" .
+            docker build --pull --no-cache --platform "linux/$ARCH" --file "$file" --tag "$image" .
             test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
             test "$(docker run --rm --network none --entrypoint python "$image" -c 'import platform; print(platform.machine())')" = "$MACHINE"
             docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image" > "native-evidence/$service-image.txt"

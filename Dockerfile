@@ -1,4 +1,4 @@
-FROM alpine:3.25 AS runtime
+FROM alpine:latest AS runtime
 # Bootstrap a separate filesystem using Alpine's signed packages and keep its APK database.
 RUN set -eux; \
     mkdir -p /rootfs/etc/apk/keys; \

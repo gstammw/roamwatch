@@ -1,4 +1,4 @@
-FROM alpine:3.25 AS build
+FROM alpine:latest AS build
 RUN apk add --no-cache build-base cmake json-c-dev libpcap-dev linux-headers patch zstd
 COPY sources/ /sources/
 WORKDIR /src
@@ -24,7 +24,7 @@ RUN set -euxo pipefail; \
     cmake -S usteer -B usteer/build; \
     cmake --build usteer/build --target usteerd --parallel 2; \
     install -m 0755 usteer/build/usteerd /usr/local/sbin/usteerd
-FROM alpine:3.25 AS runtime
+FROM alpine:latest AS runtime
 ARG RW_OBSERVER_ID=10003
 # Bootstrap a separate filesystem using Alpine's signed packages and keep its APK database.
 RUN set -eux; \

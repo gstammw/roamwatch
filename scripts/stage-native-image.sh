@@ -33,7 +33,7 @@ printf '[registry."%s"]\n  http = true\n' "$address" > "$work/buildkit.toml"
 docker buildx create --name "$builder" --driver docker-container \
     --driver-opt network=host --buildkitd-config "$work/buildkit.toml"
 repository="$address/roamwatch-$SERVICE"
-docker buildx build --builder "$builder" --pull --platform "linux/$ARCH" \
+docker buildx build --builder "$builder" --pull --no-cache --platform "linux/$ARCH" \
     --file "$DOCKERFILE" --provenance=false --sbom=false \
     --metadata-file "$work/build.json" --output type=registry,oci-mediatypes=true \
     --tag "$repository:staged" .
