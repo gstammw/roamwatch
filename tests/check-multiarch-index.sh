@@ -72,6 +72,8 @@ for arch in amd64 arm64; do
     digest=$(cat "$work/$arch.digest")
     archive="oci-archive:$work/$arch.tar:staged"
     sh scripts/export-staged-oci.sh "$repo@$digest" "$arch" "$work/$arch.json" "$work/$arch.tar"
+    config="sha256:$(sha256sum "$work/$arch.config" | cut -d ' ' -f1)"
+    python3 scripts/check-oci-archive.py "$work/$arch.tar" "$digest" "$config" "$arch"
     skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
         --dest-tls-verify=false "$archive" "docker://$destination:$arch"
     curl --noproxy '*' -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
@@ -80,6 +82,40 @@ for arch in amd64 arm64; do
     test "sha256:$(sha256sum "$work/$arch.transferred.json" | cut -d ' ' -f1)" = "$digest"
     printf 'PASS: OCI archive transfer preserved linux/%s %s\n' "$arch" "$digest"
 done
+# Verify tampering on a real fixture archive without unpacking it to the filesystem.
+python3 - "$work/amd64.tar" "$work/corrupt.tar" "$work/amd64.json" <<'PY'
+import io, json, sys, tarfile
+manifest = json.load(open(sys.argv[3]))
+layer = "blobs/sha256/" + manifest["layers"][0]["digest"][7:]
+changed = False
+with tarfile.open(sys.argv[1], "r:") as source, tarfile.open(sys.argv[2], "w:") as target:
+    for member in source:
+        if not member.isfile():
+            target.addfile(member)
+            continue
+        with source.extractfile(member) as stream:
+            content = stream.read()
+        if member.name.removeprefix("./") == layer:
+            content = bytes([content[0] ^ 1]) + content[1:]
+            changed = True
+        target.addfile(member, io.BytesIO(content))
+assert changed
+PY
+config="sha256:$(sha256sum "$work/amd64.config" | cut -d ' ' -f1)"
+if python3 scripts/check-oci-archive.py "$work/corrupt.tar" "$(cat "$work/amd64.digest")" "$config" amd64; then
+    echo "Corrupted layer accepted" >&2
+    exit 1
+fi
+if python3 scripts/check-oci-archive.py "$work/amd64.tar" "$(cat "$work/amd64.digest")" "$config" arm64; then
+    echo "Wrong archive platform accepted" >&2
+    exit 1
+fi
+if python3 scripts/check-oci-archive.py "$work/arm64.tar" "$(cat "$work/amd64.digest")" "$config" amd64; then
+    echo "Wrong archive manifest accepted" >&2
+    exit 1
+fi
+printf 'PASS: corrupted layer and wrong archive identities rejected\n'
+
 # A mismatched digest and a non-loopback source must fail before copying.
 if sh scripts/export-staged-oci.sh "$repo@$(cat "$work/amd64.digest")" amd64 "$work/arm64.json" "$work/rejected.tar"; then
     echo "Mismatched archive source accepted" >&2

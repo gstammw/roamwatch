@@ -16,7 +16,7 @@ def read(folder, name):
     return (folder / name).read_text().strip()
 
 
-def plan(root, commit, run, attempt):
+def plan(root, commit, run, attempt, archives=None):
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or not all(
             re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in (run, attempt)):
         raise ValueError("Full source commit, numeric run ID and attempt required")
@@ -55,7 +55,15 @@ def plan(root, commit, run, attempt):
         raise ValueError("Security preflight rejected: " + ", ".join(errors))
     if len({item["manifest_digest"] for item in entries}) != 4:
         raise ValueError("Expected four distinct service/platform manifests")
+    if archives is not None:
+        for entry in entries:
+            arch = entry["platform"].split("/")[1]
+            archive = archives / f"{entry['service']}-{arch}.tar"
+            subprocess.run([sys.executable, str(GATE.with_name("check-oci-archive.py")),
+                            str(archive), entry["manifest_digest"], entry["config_digest"], arch],
+                           stdout=sys.stderr, check=True)
     return {"source_commit": commit, "run_id": run, "run_attempt": attempt,
+            "archives_verified": archives is not None,
             "publication_authorized": False, "images": entries}
 
 
@@ -65,10 +73,11 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--run-attempt", required=True)
+    parser.add_argument("--archives", type=Path, help="verify all four complete OCI archives")
     args = parser.parse_args()
     try:
-        result = plan(args.evidence.resolve(), args.commit, args.run_id, args.run_attempt)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        result = plan(args.evidence.resolve(), args.commit, args.run_id, args.run_attempt, args.archives)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Transfer preflight rejected: {error}\n")
     print(json.dumps(result, indent=2))
 
