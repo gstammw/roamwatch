@@ -82,7 +82,7 @@ jobs:
           /usr/bin/python3 - "$RUNNER_TEMP/roamwatch-regression.txt" <<'PYTHON'
           import pathlib, re, sys
           log = pathlib.Path(sys.argv[1]).read_text()
-          assert re.search(r'^Ran 380 tests? in ', log, re.M), 'unexpected test count'
+          assert re.search(r'^Ran 386 tests? in ', log, re.M), 'unexpected test count'
           skips = [line for line in log.splitlines() if " ... skipped " in line]
           assert len(skips) == 1 and 'test_identity_mapping_migrates_legacy_root_owned_files' in skips[0], skips
           assert re.search(r'^OK \(skipped=1\)$', log, re.M), 'unexpected test result'
