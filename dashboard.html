@@ -1667,6 +1667,31 @@ function usteerCoverageLabel(radio) {
     const legacyReason = {managed:'listed', excluded:'ssid_filter'}[radio.usteer];
     return labels[radio.usteer_reason] ?? labels[legacyReason] ?? 'Unknown';
 }
+function showSystemInventory(parent, inventory, ips) {
+    const details = addText(parent, 'details', '', 'deploy-setup');
+    const summary = addText(details, 'summary', 'System inventory');
+    if (!inventory) {
+        addText(summary, 'span', ips.length > 1 ? ' · Ambiguous AP identity' : ' · Not reported', 'muted');
+        return;
+    }
+    const version = inventory.release ? 'OpenWrt ' + inventory.release : 'Firmware unknown';
+    addText(summary, 'span', ' · ' + version + (inventory.model ? ' · ' + inventory.model : '') +
+        (inventory.fresh ? '' : ' · Stale'), 'muted');
+    const fields = addText(details, 'dl', '', 'station-fields');
+    const seconds = inventory.uptime;
+    const uptime = seconds == null ? null : Math.floor(seconds / 86400) + 'd ' +
+        Math.floor(seconds % 86400 / 3600) + 'h ' + Math.floor(seconds % 3600 / 60) + 'm';
+    for (const [label, value] of [
+        ['Management IP', inventory.ap_ip], ['Model', inventory.model], ['Board', inventory.board_name],
+        ['OpenWrt version', inventory.release], ['Revision', inventory.revision], ['Target', inventory.target],
+        ['Kernel', inventory.kernel], ['Uptime at report', uptime], ['Last received', formatDate(inventory.received)],
+        ['Source', inventory.trust === 'mtls' ? 'Authenticated AP report' :
+            inventory.trust === 'inventory' ? 'Inventory-bound legacy report' : 'Unverified report'],
+    ]) {
+        addText(fields, 'dt', label, 'muted');
+        addText(fields, 'dd', value ?? 'Not reported');
+    }
+}
 function showTopology(aps) {
     const state = field('radio-state');
     const count = aps.reduce((total, ap) => total + ap.radios.length, 0);
@@ -1687,6 +1712,10 @@ function showTopology(aps) {
         const details = group.querySelector('details');
         details.dataset.ap = [ap.name, ...ap.ips].join(' · ');
         details.open = expanded.has(details.dataset.ap);
+        showSystemInventory(group, ap.system_inventory, ap.ips);
+        const systemDetails = group.querySelectorAll('details')[1];
+        systemDetails.dataset.ap = details.dataset.ap + ' · system';
+        systemDetails.open = expanded.has(systemDetails.dataset.ap);
         if (!ap.radios.length) {
             addText(group, 'p', 'No current radio data.', 'muted');
             continue;

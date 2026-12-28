@@ -369,6 +369,38 @@ report_policy() (
     printf '%s%s\n' "$1" "$(json_dump)"
 )
 
+report_system_inventory() (
+    # Query existing read-only ubus methods; never send the complete response.
+    [ -n "$2" ] || return
+    board=$(ubus call system board 2>/dev/null) || return
+    [ -n "$board" ] || return
+    json_init
+    json_add_string kind system_inventory
+    json_add_int version 1
+    json_add_int period 300
+    json_add_string ap_ip "$2"
+    for field in model board_name kernel release revision target; do
+        case "$field" in
+            release) selector='@.release.version' ;;
+            revision|target) selector="@.release.$field" ;;
+            *) selector="@.$field" ;;
+        esac
+        value=$(printf '%s' "$board" | jsonfilter -e "$selector" 2>/dev/null)
+        [ -n "$value" ] && [ "${#value}" -le 160 ] && json_add_string "$field" "$value"
+    done
+    info=$(ubus call system info 2>/dev/null) || info=
+    if [ -n "$info" ]; then
+        uptime=$(printf '%s' "$info" | jsonfilter -e '@.uptime' 2>/dev/null)
+        case "$uptime" in
+            ''|*[!0-9]*) ;;
+            *) [ "${#uptime}" -le 9 ] && json_add_int uptime "$uptime" ;;
+        esac
+    fi
+    [ -z "$boot_id" ] || json_add_string boot_id "$boot_id"
+    printf '%s%s\n' "$1" "$(json_dump)"
+)
+
+last_inventory=
 last_policy=0
 boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 case "$boot_id" in *[!0-9a-f-]*) boot_id= ;; esac
@@ -380,6 +412,10 @@ sample() {
                 "$stamp" "$ap" "$address" "$agent_version" "$interval"
         fi
         now=$(date +%s)
+        if [ -z "$last_inventory" ] || [ "$now" -lt "$last_inventory" ] || [ "$((now - last_inventory))" -ge 300 ]; then
+            report_system_inventory "<30>$stamp $ap wifi-monitor-telemetry: " "$address"
+            last_inventory=$now
+        fi
         if [ "$now" -lt "$last_policy" ] || [ "$((now - last_policy))" -ge 60 ]; then
             report_policy "<30>$stamp $ap wifi-monitor-telemetry: " "$address"
             last_policy=$now

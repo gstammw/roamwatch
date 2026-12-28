@@ -58,3 +58,7 @@ D6 standalone is retained even without a configuration controller; D7 is a separ
 - https://openwrt.org/docs/guide-user/installation/generic.sysupgrade
 
 Upstream ASU documents retaining the package selection and settings; actual support, package normalization and preservation of local files must be validated on the device. No access to or changes on the maintainer's local LuCI endpoint were needed for this planning revision.
+
+## D6.1a implementation increment
+
+The station collector now emits a bounded version-1 system_inventory report at startup and roughly every 300 seconds using read-only system board/info. The authenticated ingress checks the existing AP identity and management address. The monitor stores one latest report per reported IPv4 address (2048-row cap and existing retention), distinguishes trust and freshness, and does not attach it to a conflicting agent hostname or a grouped multi-IP topology entry. Existing agent and radio reports remain independent. The existing Access points UI displays reported firmware/model plus expandable details and uptime at report, not estimated live uptime. No action authorization follows from inventory, and legacy reports remain unverified or inventory-bound. Synthetic tests added; native CI and real AP acceptance still pending. No firmware checks, reboot or configuration changes in this increment.

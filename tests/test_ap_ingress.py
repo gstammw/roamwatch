@@ -130,6 +130,18 @@ class IngressTests(unittest.TestCase):
             self.assertEqual(tls.recv(1), b"")
             self.assertEqual(self.count(), 1)
 
+    def test_system_inventory_authenticated_and_claims_bound(self):
+        inventory = dict(kind="system_inventory", version=1, period=300, ap_ip=self.ap["ip"],
+                         model="Fixture AP", release="25.12.6")
+        monitor.consume_frames([telemetry(inventory)], "mtls:ap-a", self.registry, self.peer)
+        self.assertEqual(self.count("ap_system_inventory"), 1)
+        for wrong in (dict(ap_ip="192.0.2.11"), dict(bssid=MAC), dict(site="other")):
+            monitor.consume_frames([telemetry(inventory | wrong | {"release": "wrong"})],
+                                   "mtls:ap-a", self.registry, self.peer)
+        with monitor.database() as conn:
+            data = json.loads(conn.execute("SELECT snapshot FROM ap_system_inventory").fetchone()[0])
+        self.assertEqual((data["trust"], data["release"]), ("mtls", "25.12.6"))
+
     def test_usteer_keeps_only_the_authenticated_site_at_receipt(self):
         frame = b"<30>Dec 10 12:00:01 fixture-a usteer: 02:00:00:aa:bb:cc wlan0 site=other ess=lan"
         with self.direct() as address, self.connect(address) as tls:

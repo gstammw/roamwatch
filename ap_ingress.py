@@ -146,17 +146,17 @@ def check_claims(row, sample, name, ap):
                             ("ap_ip", ap["ip"]), ("hostname", ap["hostname"])):
         require(field not in sample or sample[field] == expected)
     kind = sample.get("kind")
-    require(kind in ("agent", "bss", "station", "station_link", "associations", "usteer_policy", "roam_event", "btm_event", "diagnostic_sample"))
-    if kind in ("agent", "usteer_policy"):
+    require(kind in ("agent", "bss", "station", "station_link", "associations", "usteer_policy", "system_inventory", "roam_event", "btm_event", "diagnostic_sample"))
+    if kind in ("agent", "usteer_policy", "system_inventory"):
         require(not {"bss", "iface", "interface", "ssid", "ess", "bssid"} & sample.keys())
     if kind == "agent":
         require(sample.get("ip") == ap["ip"])
-    if kind == "usteer_policy":
+    if kind in ("usteer_policy", "system_inventory"):
         require(sample.get("ap_ip") == ap["ip"])
     owned = {radio["bssid"]: iface for iface, radio in radios.items()}
     managed = sample.get("managed_bssids", [])
     require(isinstance(managed, list) and all(canonical_mac(b) in owned for b in managed))
-    if kind not in ("agent", "usteer_policy") or "bssid" in sample:
+    if kind not in ("agent", "usteer_policy", "system_inventory") or "bssid" in sample:
         bssid = canonical_mac(sample.get("bssid"))
         require(bssid in owned)
         iface = owned[bssid]

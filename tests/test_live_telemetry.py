@@ -93,6 +93,50 @@ class LiveTelemetryTests(unittest.TestCase):
         self.assertEqual(ap["usteer"]["kick_settings"], "non_enforcing")
         self.assertNotIn("private-value", json.dumps(topology))
 
+    def test_system_inventory_without_radio_or_agent_report(self):
+        monitor.store_received([self.report("system_inventory", version=1, period=300, ap_ip=AP_IP,
+                                            release="25.12.6", revision="r-fixture",
+                                            model="Fixture AP", target="mediatek/filogic",
+                                            uptime=1234, secret="not-stored")])
+        with monitor.database() as conn:
+            data = monitor.access_point_inventory(conn, [], [], {}, {}, Deployments(False, 15), {})
+        ap, = monitor.wireless_topology(data, None)
+        self.assertEqual(ap["ips"], [AP_IP])
+        self.assertEqual(ap["system_inventory"]["release"], "25.12.6")
+        self.assertEqual(ap["system_inventory"]["trust"], "unverified")
+        self.assertTrue(ap["system_inventory"]["fresh"])
+        self.assertNotIn("not-stored", json.dumps(ap))
+        monitor.initialize()
+        with monitor.database() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM ap_system_inventory").fetchone()[0], 1)
+
+    def test_system_inventory_old_and_invalid_reports(self):
+        report = lambda **fields: self.report("system_inventory", **(
+            dict(version=1, period=300, ap_ip=AP_IP, release="new", model="Fixture AP") | fields))
+        monitor.store_received([report()])
+        self.now -= 1
+        monitor.store_received([report(release="old")])
+        self.now += 2
+        monitor.store_received([report(version=True), report(period=0), report(ap_ip="bad")])
+        with patch.object(monitor.time, "time", return_value=self.now + 901):
+            with monitor.database() as conn:
+                ap, = monitor.access_point_inventory(conn, [], [], {}, {}, Deployments(False, 15), {})
+        self.assertEqual(ap["system_inventory"]["release"], "new")
+        self.assertFalse(ap["system_inventory"]["fresh"])
+
+    def test_inventory_identity_mismatch_and_ambiguous_group(self):
+        monitor.store_received([self.report("system_inventory", version=1, period=300, ap_ip=AP_IP,
+                                            model="Fixture AP")])
+        row = self.report("agent", ip=AP_IP, version="a" * 64, period="8")
+        monitor.store_received([(*row[:2], "different-ap", *row[3:])])
+        with monitor.database() as conn:
+            ap, = monitor.access_point_inventory(conn, [], [], {}, {}, Deployments(False, 15), {})
+        self.assertNotIn("system_inventory", ap)
+        first = dict(name="Fixture", log_ap="same", ip=AP_IP, system_inventory={"release": "25.12.6"})
+        second = dict(name="Fixture", log_ap="same", ip="192.0.2.3")
+        group, = monitor.wireless_topology([first, second], None)
+        self.assertNotIn("system_inventory", group)
+
     def test_reject_invalid_signal_and_neighbor_name(self):
         self.assertEqual(signed_signal(2**32 - 95), -95)
         self.assertIsNone(signed_signal(0))

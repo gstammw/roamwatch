@@ -122,6 +122,39 @@ exec {stat} "$@"
         self.assertIn(b"sent 1 BSS mappings", result.stdout)
         self.assertNotIn("ap_ip", self.capture(LEGACY)[1])
 
+    def test_system_inventory_uses_allowlisted_ubus_fields(self):
+        # The existing one-shot stations mode exercises the real collector.
+        self.stub("ubus", """case "$*" in
+    'call system board') printf '%s\n' '{"model":"Fixture AP","secret":"private"}' ;;
+    'call system info') printf '%s\n' '{"uptime":1234,"secret":"private"}' ;;
+    'list hostapd.*') printf '%s\n' hostapd.wlan0 ;;
+    'call hostapd.wlan0 get_status') printf '%s\n' '{}' ;;
+    *) exit 1 ;;
+esac
+""")
+        self.stub("jsonfilter", """cat >/dev/null
+case "$2" in
+    '@.model') printf '%s\n' 'Fixture AP' ;;
+    '@.release.version') printf '%s\n' '25.12.6' ;;
+    '@.uptime') printf '%s\n' 1234 ;;
+    '@.bssid') printf '%s\n' 02:00:00:00:00:01 ;;
+    '@.ssid') printf '%s\n' Fixture ;;
+    '@.status') printf '%s\n' DISABLED ;;
+esac
+""")
+        with (self.work / "jshn.sh").open("a") as helper:
+            helper.write('json_add_int() { json="$\{json:+$json,}\\\"$1\\\":$2"; }\n'.replace("\\{", "{"))
+        self.configure(f"secure_required {MANAGEMENT}\n")
+        result = self.run_agent()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = [json.loads(line.partition(b"wifi-monitor-telemetry: ")[2])
+                  for line in (self.captures / TLS).read_bytes().splitlines()]
+        inventory, = [frame for frame in frames if frame["kind"] == "system_inventory"]
+        self.assertEqual((inventory["ap_ip"], inventory["model"], inventory["release"], inventory["uptime"]),
+                         (MANAGEMENT, "Fixture AP", "25.12.6", 1234))
+        self.assertEqual((inventory["version"], inventory["period"]), (1, 300))
+        self.assertNotIn("private", json.dumps(inventory))
+
     def test_shadow_reuses_bytes_and_explicit_management_address(self):
         self.configure(f"shadow {MANAGEMENT}\n")
         result = self.run_agent()

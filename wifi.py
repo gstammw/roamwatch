@@ -57,6 +57,32 @@ def ip_string(value):
         return None
 
 
+def normalize_system_inventory(row):
+    """Allowlisted, versioned read-only AP report; not a device authorization."""
+    if type(row.get("version")) is not int or row["version"] != 1:
+        return None
+    if type(row.get("period")) is not int or row["period"] != 300:
+        return None
+    try:
+        address = str(ipaddress.IPv4Address(row.get("ap_ip")))
+    except (ipaddress.AddressValueError, TypeError):
+        return None
+    fields = {}
+    for key in ("model", "board_name", "kernel", "release", "revision", "target"):
+        value = row.get(key)
+        if isinstance(value, str) and 0 < len(value.encode(errors="replace")) <= 160 and value.isprintable():
+            fields[key] = value
+    if not fields:
+        return None
+    uptime = row.get("uptime")
+    if type(uptime) is int and 0 <= uptime <= 999999999:
+        fields["uptime"] = uptime
+    boot = row.get("boot_id")
+    if isinstance(boot, str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", boot):
+        fields["boot_id"] = boot
+    return {"ap_ip": address, "period": 300, **fields}
+
+
 def normalize_policy(row):
     """Keep only additive, bounded fields from a known policy protocol."""
     config = row.get("config")

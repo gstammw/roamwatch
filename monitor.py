@@ -35,7 +35,7 @@ from deployments import (HOSTAPD_INTERFACE, SIGHTING_MAX_AGE, STATION_TIMEOUT, D
                          steering_block_reason, target_association_observed)
 from roaming import ACK_PATTERN, KEY_PATTERN, ROAM_WINDOW, build_statistics, log_comment, steering_observations
 from syslog_server import BoundedRequests, LimitedSyslogServer, RELAY_SOCKET, local_relay
-from wifi import KICK_SETTINGS, normalize_policy, reported_ssid, signed_signal, station_security, valid_ssid
+from wifi import KICK_SETTINGS, normalize_policy, normalize_system_inventory, reported_ssid, signed_signal, station_security, valid_ssid
 
 LOG = logging.getLogger("wifi-monitor")
 DB = os.environ.get("MONITOR_DB", "/data/monitor.sqlite3")
@@ -156,6 +156,10 @@ def initialize():
             );
             CREATE TABLE IF NOT EXISTS usteer_policy (
                 ap TEXT PRIMARY KEY COLLATE NOCASE, received REAL NOT NULL, snapshot TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ap_system_inventory (
+                ip TEXT PRIMARY KEY, hostname TEXT NOT NULL, received REAL NOT NULL,
+                snapshot TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS association_akm (
                 ap TEXT COLLATE NOCASE, bssid TEXT, mac TEXT, started REAL, akm TEXT, reported REAL NOT NULL,
@@ -329,6 +333,7 @@ def store_received(rows, *, with_context=False):
     changes = []
     agents = []
     policies = []
+    inventories = []
     association_akms = []
     events, samples, btm, diagnostics = [], [], [], []
     for item in rows:
@@ -357,6 +362,11 @@ def store_received(rows, *, with_context=False):
         if sample.get("kind") == "btm_event":
             if endpoint and (event := btm_dialogs.structured(sample, endpoint, round(row[1] * roam_events.SECOND))):
                 btm.append(event)
+            continue
+        if sample.get("kind") == "system_inventory":
+            if len(row[2]) <= 253 and (inventory := normalize_system_inventory(sample)):
+                inventory["trust"] = endpoint.trust if endpoint else "unverified"
+                inventories.append((inventory["ap_ip"], row[2], row[1], json.dumps(inventory)))
             continue
         if sample.get("kind") == "usteer_policy":
             if policy := normalize_policy(sample):
@@ -407,7 +417,7 @@ def store_received(rows, *, with_context=False):
     if logs:
         changes.append((INSERT_LIVE_LOG, logs))
     inferred = []
-    if changes or agents or policies or association_akms:
+    if changes or agents or policies or inventories or association_akms:
         def write(conn):
             inferred.clear()
             for statement, batch in changes:
@@ -442,10 +452,22 @@ def store_received(rows, *, with_context=False):
                 ON CONFLICT(ap) DO UPDATE SET received=excluded.received, snapshot=excluded.snapshot
                 WHERE excluded.received >= usteer_policy.received
                 """, policies)
+            conn.executemany("""
+                INSERT INTO ap_system_inventory VALUES (?, ?, ?, ?)
+                ON CONFLICT(ip) DO UPDATE SET hostname=excluded.hostname, received=excluded.received,
+                    snapshot=excluded.snapshot
+                WHERE excluded.received >= ap_system_inventory.received
+                """, inventories)
+            if inventories:
+                conn.execute("""
+                    DELETE FROM ap_system_inventory WHERE ip IN (
+                        SELECT ip FROM ap_system_inventory ORDER BY received DESC, ip LIMIT -1 OFFSET 2048
+                    )
+                """)
             conn.executemany("INSERT OR IGNORE INTO association_akm VALUES (?, ?, ?, ?, ?, ?)", association_akms)
 
         if write_received(write, sum(len(batch) for _, batch in changes) + len(agents) + len(policies)
-                          + len(association_akms)):
+                          + len(inventories) + len(association_akms)):
             events.extend(inferred)
     for offset in range(0, max(len(events), len(samples), len(btm), len(diagnostics)), roam_events.BATCH_LIMIT):
         end = offset + roam_events.BATCH_LIMIT
@@ -633,6 +655,7 @@ def connection_health(observer, enabled):
 def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployments, targets):
     now = time.time()
     reports = {row["ap"]: row for row in conn.execute("SELECT * FROM telemetry_agents")}
+    inventories = {row["ip"]: row for row in conn.execute("SELECT * FROM ap_system_inventory")}
     available = deployments.observer_status(conn)[1] if deployments.enabled else None
     versions = {}
     if available:
@@ -651,13 +674,14 @@ def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployment
         if label or ip not in radio_labels:
             radio_labels[ip] = label
 
-    addresses = aliases.keys() | targets.keys() | reports.keys() | radio_labels.keys()
+    addresses = aliases.keys() | targets.keys() | reports.keys() | radio_labels.keys() | inventories.keys()
     log_names = {row["ap"].casefold(): row["ap"] for row in syslog}
     matched_logs = set()
     entries = []
     for ip in sorted(addresses):
         report = reports.get(ip)
-        hostname = report["hostname"] if report else None
+        inventory = inventories.get(ip)
+        hostname = report["hostname"] if report else inventory["hostname"] if inventory else None
         labels = (hostname, radio_labels.get(ip), aliases.get(ip), targets.get(ip), ip)
         matched = [name.casefold() for name in labels if name and name.casefold() in log_names]
         log_ap = log_names[matched[0]] if matched else next(name for name in labels if name)
@@ -672,6 +696,11 @@ def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployment
             "running_version": report["version"] if state == "reporting" else None,
             "update_required": deployment_action(versions, ip, available) == "update",
         })
+        if inventory and hostname.casefold() == inventory["hostname"].casefold():
+            system = json.loads(inventory["snapshot"])
+            system.update(received=inventory["received"],
+                          fresh=0 <= now - inventory["received"] <= system["period"] * 3)
+            entries[-1]["system_inventory"] = system
     for row in syslog:
         if row["ap"].casefold() not in matched_logs:
             entries.append({"name": row["ap"], "ip": None, "log_ap": row["ap"],
@@ -705,6 +734,10 @@ def wireless_topology(access_points, observer):
         if ap["ip"]:
             group["ips"].append(ap["ip"])
             by_ip[ap["ip"]] = group
+            if len(group["ips"]) == 1 and ap.get("system_inventory"):
+                group["system_inventory"] = ap["system_inventory"]
+            elif len(group["ips"]) > 1:
+                group.pop("system_inventory", None)
         by_name[ap["name"].casefold()] = group
 
     live_bsses = METRICS.bsses()
@@ -1442,6 +1475,7 @@ def cleanup(stop):
                 prune_actions(conn, now)
                 conn.execute("DELETE FROM observer WHERE received < ?", (now - max(3600, STALE_SECONDS),))
                 conn.execute("DELETE FROM usteer_policy WHERE received < ?", (now - RETENTION * 86400,))
+                conn.execute("DELETE FROM ap_system_inventory WHERE received < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM association_akm WHERE reported < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM radios WHERE seen < ?", (now - RETENTION * 86400,))
                 conn.execute("DELETE FROM telemetry_agents WHERE seen < ?", (now - RETENTION * 86400,))
