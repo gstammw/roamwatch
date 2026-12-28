@@ -63,12 +63,14 @@ def normalize_system_inventory(row):
         return None
     if type(row.get("period")) is not int or row["period"] != 300:
         return None
+    if not isinstance(row.get("ap_ip"), str):
+        return None
     try:
-        address = str(ipaddress.IPv4Address(row.get("ap_ip")))
+        address = str(ipaddress.IPv4Address(row["ap_ip"]))
     except (ipaddress.AddressValueError, TypeError):
         return None
     fields = {}
-    for key in ("model", "board_name", "kernel", "release", "revision", "target"):
+    for key in ("system_hostname", "model", "board_name", "kernel", "release", "revision", "target"):
         value = row.get(key)
         if isinstance(value, str) and 0 < len(value.encode(errors="replace")) <= 160 and value.isprintable():
             fields[key] = value

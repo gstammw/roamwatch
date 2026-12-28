@@ -379,8 +379,9 @@ report_system_inventory() (
     json_add_int version 1
     json_add_int period 300
     json_add_string ap_ip "$2"
-    for field in model board_name kernel release revision target; do
+    for field in system_hostname model board_name kernel release revision target; do
         case "$field" in
+            system_hostname) selector='@.hostname' ;;
             release) selector='@.release.version' ;;
             revision|target) selector="@.release.$field" ;;
             *) selector="@.$field" ;;

@@ -134,6 +134,7 @@ esac
 """)
         self.stub("jsonfilter", """cat >/dev/null
 case "$2" in
+    '@.hostname') printf '%s\n' fixture-device ;;
     '@.model') printf '%s\n' 'Fixture AP' ;;
     '@.release.version') printf '%s\n' '25.12.6' ;;
     '@.uptime') printf '%s\n' 1234 ;;
@@ -143,7 +144,8 @@ case "$2" in
 esac
 """)
         with (self.work / "jshn.sh").open("a") as helper:
-            helper.write('json_add_int() { json="$\{json:+$json,}\\\"$1\\\":$2"; }\n'.replace("\\{", "{"))
+            helper.write(r'''json_add_int() { json="${json:+$json,}\"$1\":$2"; }
+''')
         self.configure(f"secure_required {MANAGEMENT}\n")
         result = self.run_agent()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -153,6 +155,7 @@ esac
         self.assertEqual((inventory["ap_ip"], inventory["model"], inventory["release"], inventory["uptime"]),
                          (MANAGEMENT, "Fixture AP", "25.12.6", 1234))
         self.assertEqual((inventory["version"], inventory["period"]), (1, 300))
+        self.assertEqual(inventory["system_hostname"], "fixture-device")
         self.assertNotIn("private", json.dumps(inventory))
 
     def test_shadow_reuses_bytes_and_explicit_management_address(self):

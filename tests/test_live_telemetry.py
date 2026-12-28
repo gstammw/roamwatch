@@ -96,7 +96,7 @@ class LiveTelemetryTests(unittest.TestCase):
     def test_system_inventory_without_radio_or_agent_report(self):
         monitor.store_received([self.report("system_inventory", version=1, period=300, ap_ip=AP_IP,
                                             release="25.12.6", revision="r-fixture",
-                                            model="Fixture AP", target="mediatek/filogic",
+                                            model="Fixture AP", system_hostname="fixture-device", target="mediatek/filogic",
                                             uptime=1234, secret="not-stored")])
         with monitor.database() as conn:
             data = monitor.access_point_inventory(conn, [], [], {}, {}, Deployments(False, 15), {})
@@ -117,7 +117,7 @@ class LiveTelemetryTests(unittest.TestCase):
         self.now -= 1
         monitor.store_received([report(release="old")])
         self.now += 2
-        monitor.store_received([report(version=True), report(period=0), report(ap_ip="bad")])
+        monitor.store_received([report(version=True), report(period=0), report(ap_ip="bad"), report(ap_ip=True), report(ap_ip=123)])
         with patch.object(monitor.time, "time", return_value=self.now + 901):
             with monitor.database() as conn:
                 ap, = monitor.access_point_inventory(conn, [], [], {}, {}, Deployments(False, 15), {})

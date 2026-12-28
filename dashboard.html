@@ -1682,7 +1682,8 @@ function showSystemInventory(parent, inventory, ips) {
     const uptime = seconds == null ? null : Math.floor(seconds / 86400) + 'd ' +
         Math.floor(seconds % 86400 / 3600) + 'h ' + Math.floor(seconds % 3600 / 60) + 'm';
     for (const [label, value] of [
-        ['Management IP', inventory.ap_ip], ['Model', inventory.model], ['Board', inventory.board_name],
+        ['Management IP', inventory.ap_ip], ['System hostname', inventory.system_hostname],
+        ['Model', inventory.model], ['Board', inventory.board_name],
         ['OpenWrt version', inventory.release], ['Revision', inventory.revision], ['Target', inventory.target],
         ['Kernel', inventory.kernel], ['Uptime at report', uptime], ['Last received', formatDate(inventory.received)],
         ['Source', inventory.trust === 'mtls' ? 'Authenticated AP report' :

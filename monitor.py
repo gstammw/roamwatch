@@ -696,7 +696,7 @@ def access_point_inventory(conn, syslog, nodes, radio_names, aliases, deployment
             "running_version": report["version"] if state == "reporting" else None,
             "update_required": deployment_action(versions, ip, available) == "update",
         })
-        if inventory and hostname.casefold() == inventory["hostname"].casefold():
+        if inventory and hostname and hostname.casefold() == inventory["hostname"].casefold():
             system = json.loads(inventory["snapshot"])
             system.update(received=inventory["received"],
                           fresh=0 <= now - inventory["received"] <= system["period"] * 3)
