@@ -2,7 +2,7 @@ name: Source and image checks
 
 on:
   push:
-    branches: [main, development/d4.3, development/d4.4.2b, development/d4.4.2d, development/d4.4.4a, development/d5]
+    branches: [main, development/d4.3, development/d4.4.2b, development/d4.4.2d, development/d4.4.4a, development/d5, development/d6, release/v0.4.0]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
