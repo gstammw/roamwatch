@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from clients import canonical_mac
+from command_audit import APActionBusy
 from observer_actions import configured_actions, observer_supports
 from wifi import neighbor_report, signed_signal
 
@@ -309,6 +310,8 @@ class Deployments:
             if cursor.rowcount:
                 commands.append((command_id, ap))
         if on_enqueue is not None:
+            if len(commands) != len(aps):
+                raise APActionBusy("An AP already has a queued or running deployment")
             on_enqueue(commands)
         return 202, {"queued": len(commands)}
 
@@ -422,7 +425,12 @@ class Deployments:
         self.expire(conn, now)
         result = snapshot.get("deploy_result")
         if (isinstance(result, dict) and isinstance(result.get("id"), str)
-                and isinstance(result.get("ok"), bool) and isinstance(result.get("detail"), str)):
+                and isinstance(result.get("ok"), bool) and isinstance(result.get("detail"), str)
+                and isinstance(result.get("confirmed_finished", True), bool)
+                and (not result["ok"] or result.get("confirmed_finished", True))):
+            if on_result is not None:
+                # The audit reservation can outlive an expired monitoring row.
+                on_result(result)
             completed = conn.execute("""
                 UPDATE telemetry_deployments SET state = ?, updated = ?, detail = ?
                 WHERE id = ? AND state = 'running'
@@ -430,8 +438,6 @@ class Deployments:
             """, ("success" if result["ok"] else "error", now, result["detail"][-2500:], result["id"])).fetchone()
             if completed:
                 record_action(conn, now, completed["ap"], "Deployment", "Installed" if result["ok"] else "Failed")
-                if on_result is not None:
-                    on_result(result["id"], "success" if result["ok"] else "error")
             if completed and result["ok"]:
                 conn.execute("""
                     INSERT INTO telemetry_installs (ap, version) VALUES (?, ?)

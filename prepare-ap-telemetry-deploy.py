@@ -48,6 +48,16 @@ grep -Fqx "$dispatcher" /etc/sysupgrade.conf 2>/dev/null || printf '\n%s\n' "$di
 mv -f "$new_dispatcher" "$dispatcher"
 mv -f "$new_keys" "$auth"
 '''
+DIRECT_DEPLOY_LOCK = r'''
+umask 077
+lock=/tmp/roamwatch-deploy.lock
+mkdir "$lock" 2>/dev/null || { echo 'RoamWatch: deployment already in progress.' >&2; exit 65; }
+trap 'rmdir "$lock"' EXIT
+# An interrupted SSH command can leave its installer process running.
+trap 'trap - EXIT; exit 129' HUP
+trap 'trap - EXIT; exit 130' INT
+trap 'trap - EXIT; exit 143' TERM
+'''
 
 
 def host_keys(path, address):
@@ -194,7 +204,20 @@ def direct_installer(target, port, interval, *, accept_new):
     if not 1 <= port <= 65535 or not 1 <= interval <= 86400:
         raise ValueError("Use a TCP port in 1–65535 and an interval in 1–86400 seconds.")
     archive, _ = telemetry_archive(PROJECT)
-    command = f"set -- {target} {port} {interval}\n" + (PROJECT / "install-ap-telemetry.remote.sh").read_text()
+    command = (
+        f"set -- {shlex.quote(str(target))} {port} {interval}\n"
+        + DIRECT_DEPLOY_LOCK
+        + "(\n"
+        + (PROJECT / "install-ap-telemetry.remote.sh").read_text()
+        + """
+)
+status=$?
+if [ "$status" -ge 128 ]; then
+    trap - EXIT
+fi
+exit "$status"
+"""
+    )
 
     def install(address, name, interface, *, key_address, jump):
         ssh = ssh_connection(address, key_address, jump, accept_new=accept_new)

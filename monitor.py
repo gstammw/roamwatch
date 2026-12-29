@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import ap_ingress
 import btm_dialogs
 from browser_security import BrowserPolicy, Principal, unique_object
-from command_audit import AuditUnavailable, CommandAudit
+from command_audit import APActionBusy, AuditUnavailable, CommandAudit
 import observer_channel
 import roam_events
 import roam_diagnostics
@@ -1443,6 +1443,11 @@ class WebHandler(BaseHTTPRequestHandler):
                 status, result = deployments.enqueue(conn, ap, on_enqueue=approve)
                 if status != 202 and self.audit is not None:
                     self.audit.deny(self.principal, "deploy", "deployment_unavailable", scope)
+        except APActionBusy:
+            if self.audit is not None:
+                self.audit.deny(self.principal, "deploy", "ap_operation_reserved", scope)
+            self.send_json(409, {"error": "An AP already has a reserved or unresolved operation."})
+            return
         except PermissionError:
             self.denied("deploy", command=True)
             return
@@ -1576,12 +1581,25 @@ def record_observer_audit(audit, command_id, state, *, observed=False):
         LOG.warning("Observer result could not be recorded in the command audit")
 
 
+def record_deployment_audit(audit, result):
+    command = audit.get(result["id"])
+    if not command or command["action"] != "deploy":
+        return
+    if result.get("confirmed_finished", result["ok"]) is True:
+        state = "success" if result["ok"] else "error"
+        previous = "error" if command["state"] == "error" else "handed_off"
+        audit.transition(result["id"], previous, state, "observer_result", "confirmed_finished")
+    else:
+        audit.transition(result["id"], "handed_off", "handed_off", "observer_result_uncertain", "unknown")
+
+
 def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None):
     if (not all(isinstance(snapshot.get(k), dict) for k in ("remote_info", "get_clients"))
             or not valid_action_capabilities(snapshot.get("action_capabilities"))):
         raise ValueError("Invalid snapshot")
     retained = {k: v for k, v in snapshot.items() if k not in ("station_result", "deploy_result")}
     payload = json.dumps(retained, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    result_audit_error = None
     try:
         with database() as conn:
             conn.execute("PRAGMA busy_timeout=1500")
@@ -1595,19 +1613,30 @@ def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None
                 (now - age, payload, sampled),
             )
             authorize = None
-            on_result = None
+            on_deploy_result = None
+            on_station_result = None
             if audit is not None:
                 authorize = lambda job, action: authorize_handoff(audit, policy, snapshot, job, action)
-                on_result = lambda command_id, state, **kwargs: record_observer_audit(audit, command_id, state, **kwargs)
-            job = deployments.exchange(conn, snapshot, now, authorize=authorize, on_result=on_result)
-            station = deployments.exchange_station_query(
-                conn, snapshot, now, sample_age=age, authorize=authorize, on_result=on_result)
-            reply = {"ok": True, "deployment": job, "station_query": station}
-            observer_channel.encode(reply, observer_channel.MAX_REPLY)
+                on_deploy_result = lambda result: record_deployment_audit(audit, result)
+                on_station_result = lambda command_id, state, **kwargs: record_observer_audit(
+                    audit, command_id, state, **kwargs)
+            try:
+                job = deployments.exchange(conn, snapshot, now, authorize=authorize, on_result=on_deploy_result)
+            except AuditUnavailable as error:
+                # The authenticated observation is useful even while the result audit is unavailable.
+                result_audit_error = error
+            else:
+                station = deployments.exchange_station_query(
+                    conn, snapshot, now, sample_age=age, authorize=authorize, on_result=on_station_result)
+                reply = {"ok": True, "deployment": job, "station_query": station}
+                observer_channel.encode(reply, observer_channel.MAX_REPLY)
     except sqlite3.OperationalError as error:
         if is_storage_error(error):
             record_storage(error=error.sqlite_errorname)
         raise
+    if result_audit_error is not None:
+        # No acknowledgement or new job. The Observer retains the result for a later exchange.
+        raise OSError("Deployment result audit unavailable") from result_audit_error
     return reply
 
 

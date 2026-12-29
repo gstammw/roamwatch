@@ -148,12 +148,24 @@ case "${1:-}" in
         mkdir "$lock" 2>/dev/null || { echo 'RoamWatch: deployment already in progress.' >&2; exit 65; }
         archive=$lock/archive
         trap 'rm -f "$archive"; rmdir "$lock"' EXIT
-        trap 'exit 1' HUP INT TERM
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         # Bound the read and reject even an otherwise approved archive with a suffix.
         head -c "$((archive_size + 1))" > "$archive" || deny
         digest=$(sha256sum "$archive") || deny
         [ "${digest%% *}" = "$archive_hash" ] || deny
+        # The installer can outlive an interrupted SSH command.
+        trap 'trap - EXIT; exit 129' HUP
+        trap 'trap - EXIT; exit 130' INT
+        trap 'trap - EXIT; exit 143' TERM
         install_agent "$@" < "$archive"
+        status=$?
+        if [ "$status" -ge 128 ]; then
+            trap - EXIT
+            exit "$status"
+        fi
+        [ "$status" -eq 0 ] || exit 66
         ;;
     roamwatch-station)
         [ "$#" -eq 3 ] && valid_station "$2" "$3" || deny

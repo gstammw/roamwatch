@@ -342,18 +342,25 @@ class TelemetryWorker:
         result = {"id": job["id"], "ok": False, "version": self.version}
         status = self.availability()
         if status != "ready":
-            return {**result, "detail": status}
+            return {**result, "detail": status, "confirmed_finished": True}
         try:
             address = ipaddress.IPv4Address(job["ap"])
             completed = subprocess.run(ssh_command(address, self.remote_command), input=self.archive,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35)
             result["ok"] = completed.returncode == 0
+            # Older AP dispatchers can return 1 after an interrupted install.
+            # Accept success, explicit refusals and the restricted dispatcher's final error status.
+            result["confirmed_finished"] = completed.returncode in (0, 64, 65, 66, 127)
             result["detail"] = ("Installer completed. Check the reported running version to verify telemetry."
                                 if result["ok"] else "AP installation failed.")
             if completed.returncode == 255:
                 result["detail"] = "SSH failed. Check connectivity, host pin and key authorization before retrying."
             if completed.returncode == 64:
                 result["detail"] = "AP rejected the deployment command or archive. Check enrollment."
+            if completed.returncode == 65:
+                result["detail"] = "Another operation holds the AP lock."
+            if completed.returncode == 66:
+                result["detail"] = "AP installer exited with an error."
             if completed.returncode == 127:
                 result["detail"] = "Re-enroll this AP as an administrator to install the restricted SSH command."
         except subprocess.TimeoutExpired:

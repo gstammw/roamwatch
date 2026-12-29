@@ -126,12 +126,98 @@ class WorkerCapabilities(unittest.TestCase):
         self.assertNotIn("station_result", worker.report())
         self.assertEqual(self.executor.submit.call_count, 2)
 
-    def test_enrollment_matches_dedicated_collector_in_instance_settings(self):
-        env_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / ".env"
+    def test_enrollment_and_direct_deployment_share_endpoint_and_lock(self):
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env_file = fixture / ".env"
         env_file.write_text("TELEMETRY_COLLECTOR_IP=192.0.2.201\nTELEMETRY_COLLECTOR_PORT=1514\n")
         args = SimpleNamespace(target=None, port=None, interval=None)
         expected = (ipaddress.IPv4Address("192.0.2.201"), 1514, 8)
         self.assertEqual(enroll.deployment_settings(args, enroll.read_instance_settings(env_file)), expected)
+
+        (fixture / "ap-roamwatch-ssh.sh").write_text((enroll.PROJECT / "ap-roamwatch-ssh.sh").read_text())
+        (fixture / "install-ap-telemetry.remote.sh").write_text("""\
+cat >/dev/null
+if [ -n "${CONTENDER:-}" ]; then
+    CONTENDER= sh "$CONTENDER" < payload
+    [ "$?" -eq 65 ] && [ -d deploy.lock ] || exit 74
+fi
+if [ -n "${INTERRUPT:-}" ]; then
+    kill -s "$INTERRUPT" "$$"
+    exit "$?"
+fi
+if [ -n "${INSTALLER_INTERRUPT:-}" ]; then
+    exec sh -c 'kill -s "$1" "$$"' sh "$INSTALLER_INTERRUPT"
+fi
+[ ! -e reject ] || exit 73
+touch accepted
+""")
+        (fixture / "payload").write_bytes(b"tar")
+        lock = fixture / "deploy.lock"
+        lock.mkdir()
+        archive = lock / "archive"
+        archive.write_bytes(b"already running")
+        with patch.multiple(enroll, PROJECT=fixture, telemetry_archive=Mock(return_value=(b"tar", "a" * 64))):
+            restricted = enroll.dispatcher_script(*expected)
+            direct = enroll.direct_installer(*expected, accept_new=False)
+            with (patch.object(enroll, "ssh_connection", return_value=["ssh", "fixture"]),
+                  patch.object(enroll.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 40)) as ssh,
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                direct(AP, "Fixture AP", None, key_address=None, jump=None)
+            ssh.assert_called_once()
+            direct_command = ssh.call_args.args[0][-1]
+        self.assertEqual(archive.read_bytes(), b"already running")
+
+        commands = fixture / "restricted.sh", fixture / "direct.sh"
+        for path, script in zip(commands, (restricted, direct_command), strict=True):
+            path.write_bytes(script.replace("/tmp/roamwatch-deploy.lock", "./deploy.lock").encode())
+
+        def run(command, *, contender="", interrupt="", installer_interrupt=""):
+            return subprocess.run(
+                ["sh", command], cwd=fixture, input=b"tar", capture_output=True, timeout=3,
+                env=os.environ | {"SSH_ORIGINAL_COMMAND": "roamwatch-deploy 192.0.2.201 1514 8",
+                                  "CONTENDER": contender, "INTERRUPT": interrupt,
+                                  "INSTALLER_INTERRUPT": installer_interrupt},
+            )
+
+        accepted = fixture / "accepted"
+        for command in commands:
+            result = run(command)
+            self.assertEqual(result.returncode, 65, result.stderr)
+            self.assertEqual(archive.read_bytes(), b"already running")
+            self.assertFalse(accepted.exists())
+        archive.unlink()
+        lock.rmdir()
+        for owner, contender in (commands, commands[::-1]):
+            result = run(owner, contender=contender.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(accepted.exists())
+            self.assertFalse(lock.exists())
+            accepted.unlink()
+        for command in commands:
+            for signal, expected_status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+                with self.subTest(command=command.name, signal=signal):
+                    result = run(command, interrupt=signal)
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    self.assertTrue(lock.is_dir())
+                    archive.unlink(missing_ok=True)
+                    lock.rmdir()
+        for command in commands:
+            result = run(command, installer_interrupt="TERM")
+            self.assertEqual(result.returncode, 143, result.stderr)
+            self.assertTrue(lock.is_dir())
+            archive.unlink(missing_ok=True)
+            lock.rmdir()
+        (fixture / "reject").touch()
+        for command, expected_status in zip(commands, (66, 73), strict=True):
+            result = run(command)
+            self.assertEqual(result.returncode, expected_status, result.stderr)
+            self.assertFalse(lock.exists())
+        with patch.dict(os.environ, TELEMETRY_COLLECTOR_IP=str(expected[0]), TELEMETRY_COLLECTOR_PORT=str(expected[1])):
+            worker = TelemetryWorker(self.executor)
+        for returncode, confirmed in ((0, True), (1, False), (65, True), (66, True), (143, False), (255, False)):
+            with self.subTest(returncode=returncode), patch("telemetry_worker.subprocess.run",
+                                                           return_value=SimpleNamespace(returncode=returncode)):
+                self.assertIs(worker.install(DEPLOYMENT)["confirmed_finished"], confirmed)
 
     def test_station_only_reenrollment_replaces_previous_deployment_dispatcher(self):
         fixture = Path(self.enterContext(tempfile.TemporaryDirectory()))

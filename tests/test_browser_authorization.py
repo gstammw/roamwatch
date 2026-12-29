@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import monitor
 from browser_security import ACTIONS, ASSERTION, SIGNING_CONTEXT, BrowserPolicy, Principal
 from clients import FritzBox
-from command_audit import AuditUnavailable, CommandAudit, record_disconnect_test
+from command_audit import APActionBusy, AuditUnavailable, CommandAudit, record_disconnect_test
 
 
 def b64(value):
@@ -245,7 +245,7 @@ class BrowserAuthorizationTests(TestCase):
         self.assertEqual(self.http("POST", path, body=body, headers=valid | {"Origin": "https://foreign.example"})[0], 403)
         self.assertEqual(self.http("POST", path, body=body, headers=valid, session="different-fixture-session")[0], 403)
         self.assertEqual(self.http("POST", path, body=body, signed_body="{}", headers=valid)[0], 403)
-        with sqlite3.connect(self.audit.path) as lock:
+        with closing(sqlite3.connect(self.audit.path)) as lock, lock:
             lock.execute("BEGIN EXCLUSIVE")
             self.assertEqual(self.http("POST", path, body=body, headers=valid)[0], 503)
         with monitor.database() as conn:
@@ -303,7 +303,7 @@ class BrowserAuthorizationTests(TestCase):
         self.audit.approve(self.alice, "station.read", [("allowed", binding, "browser_request")], "signed-request")
         self.assertEqual(self.audit.open_commands()[0]["state"], "approved")
         job = {"id": "allowed", "ap": "192.0.2.10", "iface": "wlan0", "mac": mac}
-        with sqlite3.connect(self.audit.path) as lock:
+        with closing(sqlite3.connect(self.audit.path)) as lock, lock:
             lock.execute("BEGIN EXCLUSIVE")
             self.assertFalse(monitor.authorize_handoff(self.audit, self.policy, self.snapshot, job, "station.read"))
         self.assertTrue(monitor.authorize_handoff(self.audit, self.policy, self.snapshot, job, "station.read"))
@@ -314,6 +314,83 @@ class BrowserAuthorizationTests(TestCase):
         self.assertFalse(monitor.authorize_handoff(
             reopened, self.policy, self.snapshot, job | {"id": "other", "ap": "192.0.2.11"}, "station.read"))
         self.assertEqual(reopened.get("other")["state"], "blocked")
+        self.check_deploy_reservation_through_observer_exchange()
+
+    def check_deploy_reservation_through_observer_exchange(self):
+        self.config["grants"]["alice"].append({"action": "deploy", "site": "*", "ess": "*"})
+        self.start_http()
+        policy = self.server.browser_policy
+        deployments = self.server.deployments
+        ap, other = "192.0.2.10", "192.0.2.11"
+        deployments.config.write_text(json.dumps({ap: "First fixture", other: "Second fixture"}))
+        self.snapshot.update(get_clients={}, action_capabilities=["deploy"], deploy_status="ready", deploy_idle=True,
+                             deploy_version="a" * 64)
+        monitor.reset_observer("fixture-observer")
+
+        def exchange(**fields):
+            return monitor.observer_exchange(deployments, self.snapshot | fields, time.monotonic_ns(),
+                                             audit=self.audit, policy=policy)
+
+        exchange()
+        _, session = self.http("GET", "/api/session")
+        headers = {"Origin": "https://monitor.example", "X-CSRF-Token": session["csrf"],
+                   "Content-Type": "application/json"}
+        with patch("command_audit.AP_EXCLUSIVE_ACTIONS", frozenset({"deploy", "ap.reboot"})):
+            self.audit.approve(self.alice, "ap.reboot",
+                               [("maintenance", policy.deploy_scope(other), "fixture")], "maintenance-first")
+            self.assertEqual(self.http("POST", "/api/deployments", body='{"ap":"all"}', headers=headers)[0], 409)
+            with monitor.database() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM telemetry_deployments").fetchone()[0], 0)
+            self.assertTrue(self.audit.transition("maintenance", "approved", "blocked", "fixture"))
+
+            self.assertEqual(self.http("POST", "/api/deployments",
+                                       body=json.dumps({"ap": ap}), headers=headers)[0], 202)
+            with monitor.database() as conn:
+                command_id = conn.execute("SELECT id FROM telemetry_deployments WHERE ap = ?", (ap,)).fetchone()[0]
+            for selection in ("all", ap):
+                with self.subTest(selection=selection):
+                    self.assertEqual(self.http("POST", "/api/deployments",
+                                               body=json.dumps({"ap": selection}), headers=headers)[0], 409)
+            with monitor.database() as conn:
+                self.assertIsNone(conn.execute("SELECT id FROM telemetry_deployments WHERE ap = ?",
+                                               (other,)).fetchone())
+            job = [(command_id + "-maintenance", policy.deploy_scope(ap), "fixture")]
+            with self.assertRaises(APActionBusy):
+                self.audit.approve(self.alice, "ap.reboot", job, "deploy-first")
+
+            with patch.object(deployments, "exchange_station_query", side_effect=sqlite3.OperationalError("fixture")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    exchange()
+            self.assertEqual(self.audit.get(command_id)["state"], "handed_off")
+            with monitor.database() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM telemetry_deployments WHERE id = ?",
+                                              (command_id,)).fetchone()[0], "queued")
+            monitor.reset_observer("fixture-observer")
+            self.assertIsNone(exchange()["deployment"])
+            with self.assertRaises(APActionBusy):
+                self.audit.approve(self.alice, "ap.reboot", job, "lost-reply")
+
+            self.assertEqual(self.http("POST", "/api/deployments",
+                                       body=json.dumps({"ap": other}), headers=headers)[0], 202)
+            completed = exchange()["deployment"]
+            with monitor.database() as conn:
+                deployments.expire(conn, time.time() + 91)
+            terminal = {"id": completed["id"], "ok": False, "detail": "Installer finished", "confirmed_finished": True}
+            with closing(sqlite3.connect(self.audit.path)) as lock, lock:
+                lock.execute("BEGIN EXCLUSIVE")
+                with self.assertRaises(OSError):
+                    exchange(deploy_result=terminal, remote_info={})
+            with monitor.database() as conn:
+                snapshot = json.loads(conn.execute("SELECT snapshot FROM observer").fetchone()[0])
+                self.assertEqual(snapshot["remote_info"], {})
+                self.assertNotIn("deploy_result", snapshot)
+            self.assertEqual(self.audit.get(completed["id"])["state"], "handed_off")
+            exchange(deploy_result=terminal)
+            exchange(deploy_result=terminal)
+            self.assertEqual(self.audit.get(completed["id"])["state"], "error")
+            self.audit.approve(self.alice, "ap.reboot",
+                               [("other-maintenance", policy.deploy_scope(other), "fixture")], "late-result")
+            self.assertEqual(self.audit.get(command_id)["state"], "handed_off")
 
     def test_audit_limit_atomicity_and_effectless_test(self):
         scope = self.policy.station_scope(self.snapshot, self.node)
@@ -330,3 +407,35 @@ class BrowserAuthorizationTests(TestCase):
         with self.assertRaises(AuditUnavailable):
             self.audit.approve(self.alice, "disconnect", [("replay", scope, "fixture")], "request-one")
         self.assertIsNone(self.audit.get("replay"))
+        self.check_legacy_deployment_results_and_expired_reservations()
+
+    def check_legacy_deployment_results_and_expired_reservations(self):
+        scope = self.policy.deploy_scope("192.0.2.10")
+        fixture = [("replacement", scope, "fixture")]
+        with patch("command_audit.AP_EXCLUSIVE_ACTIONS", frozenset()):
+            self.audit.approve(self.alice, "deploy", [("legacy", scope, "fixture")], "legacy-request")
+            self.assertTrue(self.audit.transition("legacy", "approved", "handed_off", "fixture"))
+        with self.assertRaises(APActionBusy):
+            self.audit.approve(self.alice, "deploy", fixture, "replacement-request")
+        unknown = {"id": "legacy", "ok": False, "detail": "Transport dropped"}
+        monitor.record_deployment_audit(self.audit, unknown)
+        monitor.record_deployment_audit(self.audit, unknown)
+        self.assertEqual(self.audit.get("legacy")["effect"], "unknown")
+        entries = [json.loads(row) for row in self.audit.export()]
+        self.assertEqual(sum(row["reason"] == "observer_result_uncertain" for row in entries), 1)
+        with self.assertRaises(APActionBusy):
+            self.audit.approve(self.alice, "deploy", fixture, "replacement-request")
+        monitor.record_deployment_audit(self.audit, {"id": "legacy", "ok": True})
+        with patch("command_audit.AP_EXCLUSIVE_ACTIONS", frozenset()):
+            self.audit.approve(self.alice, "deploy", [("legacy-error", scope, "fixture")], "legacy-error-request")
+            self.assertTrue(self.audit.transition("legacy-error", "approved", "handed_off", "fixture"))
+            self.assertTrue(self.audit.transition("legacy-error", "handed_off", "error", "observer_result"))
+        with self.assertRaises(APActionBusy):
+            self.audit.approve(self.alice, "deploy", fixture, "replacement-request")
+        monitor.record_deployment_audit(self.audit, {"id": "legacy-error", "ok": True})
+        now = int(time.time())
+        with patch("command_audit.time.time", return_value=now):
+            self.audit.approve(self.alice, "deploy", fixture, "replacement-request")
+        with patch("command_audit.time.time", return_value=now + 1801):
+            self.audit.approve(self.alice, "deploy", [("after-expiry", scope, "fixture")], "after-expiry-request")
+        self.assertEqual(self.audit.get("replacement")["state"], "blocked")

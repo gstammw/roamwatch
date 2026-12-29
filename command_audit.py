@@ -1,4 +1,5 @@
 """Durable browser command decisions and bounded, sanitized audit events."""
+import ipaddress
 import json
 import logging
 import sqlite3
@@ -7,6 +8,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 LOG = logging.getLogger("wifi-monitor.audit")
+AP_EXCLUSIVE_ACTIONS = frozenset({"deploy"})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS browser_request (
     id TEXT PRIMARY KEY
@@ -17,6 +19,11 @@ CREATE TABLE IF NOT EXISTS command (
     expires INTEGER NOT NULL, state TEXT NOT NULL, effect TEXT NOT NULL DEFAULT 'unobserved',
     UNIQUE (request_key, action, target)
 );
+CREATE TABLE IF NOT EXISTS ap_reservation (
+    ap TEXT PRIMARY KEY NOT NULL, command_id TEXT UNIQUE NOT NULL REFERENCES command(id)
+);
+CREATE INDEX IF NOT EXISTS command_unresolved_ap_action ON command(action)
+    WHERE state = 'handed_off' OR (state = 'error' AND effect = 'unobserved');
 CREATE TABLE IF NOT EXISTS audit_event (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, command_id TEXT,
     actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL,
@@ -27,6 +34,27 @@ CREATE TABLE IF NOT EXISTS audit_event (
 
 class AuditUnavailable(Exception):
     pass
+
+
+class APActionBusy(Exception):
+    pass
+
+
+def _ap_target(scope):
+    ap = scope.get("ap") if isinstance(scope, dict) else None
+    if not isinstance(ap, str):
+        raise AuditUnavailable("AP action requires an IPv4 target")
+    try:
+        return str(ipaddress.IPv4Address(ap))
+    except ipaddress.AddressValueError as error:
+        raise AuditUnavailable("AP action requires an IPv4 target") from error
+
+
+def _stored_ap(target):
+    try:
+        return _ap_target(json.loads(target))
+    except ValueError as error:
+        raise AuditUnavailable("Stored AP action target is invalid") from error
 
 
 class CommandAudit:
@@ -44,6 +72,7 @@ class CommandAudit:
                 if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                     raise AuditUnavailable("Audit rollback journal is unavailable")
                 conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA foreign_keys=ON")
                 # Leave space for the rollback journal. Provision the volume independently.
                 pages = self.bytes // (2 * conn.execute("PRAGMA page_size").fetchone()[0])
                 if conn.execute(f"PRAGMA max_page_count={pages}").fetchone()[0] != pages:
@@ -73,12 +102,51 @@ class CommandAudit:
         except AuditUnavailable:
             LOG.warning("Could not record browser command denial")
 
+    def _record_state(self, conn, row, state, reason, effect="unobserved"):
+        conn.execute("UPDATE command SET state = ?, effect = ? WHERE id = ?", (state, effect, row["id"]))
+        self.event(conn, row["id"], row["actor"], row["action"], row["target"],
+                   "blocked" if state == "blocked" else "recorded", reason, state, effect)
+
+    @staticmethod
+    def _release_ap(conn, command_id):
+        conn.execute("DELETE FROM ap_reservation WHERE command_id = ?", (command_id,))
+
+    @staticmethod
+    def _unreserved_ap_claims(conn):
+        # A pre-reservation Observer could report a lost SSH exchange as an ordinary error.
+        placeholders = ", ".join("?" for _ in AP_EXCLUSIVE_ACTIONS)
+        rows = conn.execute(f"""
+            SELECT command.target FROM command LEFT JOIN ap_reservation ON ap_reservation.command_id = command.id
+            WHERE (command.state = 'handed_off' OR (command.state = 'error' AND command.effect = 'unobserved'))
+                AND command.action IN ({placeholders}) AND ap_reservation.command_id IS NULL
+        """, tuple(AP_EXCLUSIVE_ACTIONS))
+        return {_stored_ap(row["target"]) for row in rows}
+
+    def _reserve_ap(self, conn, ap, command_id, now, unreserved_claims):
+        if ap in unreserved_claims:
+            return False
+        owner = conn.execute("""
+            SELECT command.* FROM ap_reservation JOIN command ON command.id = ap_reservation.command_id
+            WHERE ap_reservation.ap = ?
+        """, (ap,)).fetchone()
+        if owner is not None:
+            if owner["id"] == command_id:
+                return True
+            if owner["state"] != "approved" or owner["expires"] > now:
+                return False
+            self._record_state(conn, owner, "blocked", "approval_expired")
+            self._release_ap(conn, owner["id"])
+        conn.execute("INSERT INTO ap_reservation VALUES (?, ?)", (ap, command_id))
+        return True
+
     def approve(self, principal, action, commands, request_key):
         created = int(time.time())
         expiry = created + (1800 if action == "deploy" else 25)
         if principal.expires:
             expiry = min(expiry, principal.expires)
         with self.transaction() as conn:
+            reserves_ap = action in AP_EXCLUSIVE_ACTIONS
+            unreserved_claims = self._unreserved_ap_claims(conn) if reserves_ap else ()
             if request_key is not None:
                 conn.execute("INSERT INTO browser_request VALUES (?)", (request_key,))
             for command_id, scope, reason in commands:
@@ -86,6 +154,10 @@ class CommandAudit:
                 conn.execute("INSERT INTO command (id, actor, profile, request_key, action, target, created, expires, state) "
                              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved')",
                              (command_id, principal.actor, principal.profile, request_key, action, target, created, expiry))
+                if reserves_ap:
+                    ap = _ap_target(scope)
+                    if not self._reserve_ap(conn, ap, command_id, time.time(), unreserved_claims):
+                        raise APActionBusy(ap)
                 self.event(conn, command_id, principal.actor, action, target, "allowed", reason, "approved")
 
     def get(self, command_id):
@@ -106,14 +178,38 @@ class CommandAudit:
         except sqlite3.Error as error:
             raise AuditUnavailable("Open command status unavailable") from error
 
+    def _handoff_ap(self, conn, row):
+        now = time.time()
+        if row["expires"] <= now:
+            reason = "approval_expired"
+        elif not self._reserve_ap(conn, _stored_ap(row["target"]), row["id"], now, self._unreserved_ap_claims(conn)):
+            reason = "ap_action_busy"
+        else:
+            return True
+        self._record_state(conn, row, "blocked", reason)
+        self._release_ap(conn, row["id"])
+        return False
+
     def transition(self, command_id, previous, state, reason, effect="unobserved"):
         with self.transaction() as conn:
-            row = conn.execute("UPDATE command SET state = ?, effect = ? WHERE id = ? AND state = ? "
-                               "RETURNING actor, action, target", (state, effect, command_id, previous)).fetchone()
+            row = conn.execute("SELECT * FROM command WHERE id = ? AND state = ?", (command_id, previous)).fetchone()
             if row is None:
                 return False
-            self.event(conn, command_id, row["actor"], row["action"], row["target"],
-                       "blocked" if state == "blocked" else "recorded", reason, state, effect)
+            if row["action"] in AP_EXCLUSIVE_ACTIONS:
+                if previous == "approved" and state == "handed_off":
+                    if not self._handoff_ap(conn, row):
+                        return False
+                elif previous == "approved" and state == "blocked":
+                    self._release_ap(conn, command_id)
+                elif previous == "handed_off" and state == "handed_off" and effect == "unknown":
+                    if row["effect"] == effect:
+                        return True
+                elif (state in ("success", "error") and effect == "confirmed_finished"
+                      and (previous == "handed_off" or (previous == "error" and row["effect"] == "unobserved"))):
+                    self._release_ap(conn, command_id)
+                else:
+                    return False
+            self._record_state(conn, row, state, reason, effect)
             return True
 
     def export(self, after=0, limit=500):
