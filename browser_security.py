@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-ACTIONS = frozenset({"view", "station.read", "steer", "deploy", "disconnect"})
+LEGACY_ACTIONS = frozenset({"view", "station.read", "steer", "deploy"})
+ACTIONS = LEGACY_ACTIONS | {"disconnect"}
 BASIC_READ = ACTIONS & {"view", "station.read"}
 TOKEN = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
 NONCE = re.compile(r"[A-Za-z0-9_-]{22,128}")
@@ -188,7 +189,7 @@ class BrowserPolicy:
         if principal.profile == "basic-read":
             return not write and action in BASIC_READ
         if principal.profile == "legacy-actions":
-            return action != "disconnect"
+            return action in LEGACY_ACTIONS
         return any(grant_action == action and (grant_site == "*" or grant_site == site)
                    and (grant_ess == "*" or grant_ess == ess)
                    for grant_action, grant_site, grant_ess in self.grants.get(principal.actor, ()))

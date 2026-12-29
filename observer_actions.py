@@ -2,7 +2,8 @@
 import os
 
 
-ACTION_CAPABILITIES = frozenset({"station.read", "steer", "deploy"})
+DEFAULT_ACTION_CAPABILITIES = frozenset({"station.read", "steer", "deploy"})
+ACTION_CAPABILITIES = DEFAULT_ACTION_CAPABILITIES
 
 
 def valid_action_capabilities(value):
@@ -15,7 +16,7 @@ def valid_action_capabilities(value):
 def configured_actions(enabled):
     value = os.environ.get("OBSERVER_ACTIONS")
     if value is None:
-        return ACTION_CAPABILITIES if enabled else frozenset()
+        return DEFAULT_ACTION_CAPABILITIES if enabled else frozenset()
     actions = [action.strip() for action in value.split(",")] if value else []
     if not valid_action_capabilities(actions):
         raise ValueError("OBSERVER_ACTIONS must list each of station.read, steer and deploy at most once.")

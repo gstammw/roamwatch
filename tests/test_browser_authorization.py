@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import monitor
-from browser_security import ASSERTION, SIGNING_CONTEXT, BrowserPolicy, Principal
+from browser_security import ACTIONS, ASSERTION, SIGNING_CONTEXT, BrowserPolicy, Principal
 from clients import FritzBox
 from command_audit import AuditUnavailable, CommandAudit, record_disconnect_test
 
@@ -291,6 +291,8 @@ class BrowserAuthorizationTests(TestCase):
             for action in ("station.read", "steer", "deploy"):
                 self.assertEqual(policy.allowed(basic, action, write=True), write)
             self.assertFalse(policy.allowed(basic, "disconnect", write=True))
+            with patch("browser_security.ACTIONS", ACTIONS | {"ap.reboot"}):
+                self.assertFalse(policy.allowed(basic, "ap.reboot", write=True))
             self.assertFalse(policy.allowed(self.alice, "station.read"))
 
     def test_durable_handoff_scoped_to_target_and_no_repeat_after_restart(self):

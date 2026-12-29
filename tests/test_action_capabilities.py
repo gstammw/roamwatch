@@ -40,7 +40,12 @@ class WorkerCapabilities(unittest.TestCase):
         self.executor = Mock()
 
     def test_strict_allowlist_with_master_switch(self):
-        self.assertEqual(TelemetryWorker(self.executor).actions, ACTION_CAPABILITIES)
+        defaults = frozenset({"station.read", "steer", "deploy"})
+        self.assertEqual(TelemetryWorker(self.executor).actions, defaults)
+        with patch("observer_actions.ACTION_CAPABILITIES", ACTION_CAPABILITIES | {"ap.reboot"}):
+            self.assertTrue(valid_action_capabilities(["ap.reboot"]))
+            self.assertEqual(TelemetryWorker(self.executor).actions, defaults)
+            self.assertEqual(Deployments(True, 15).actions, defaults)
         with patch.dict(os.environ, OBSERVER_ACTIONS=""):
             self.assertEqual(TelemetryWorker(self.executor).report()["action_capabilities"], [])
         for value in ("disconnect", "station.read,disconnect", "deploy,", "steer,steer", "DEPLOY"):
@@ -65,7 +70,7 @@ class WorkerCapabilities(unittest.TestCase):
             self.archive.assert_not_called()
             with patch.dict(os.environ, TELEMETRY_COLLECTOR_IP="192.0.2.201", TELEMETRY_COLLECTOR_PORT="1514"):
                 worker = TelemetryWorker(self.executor)
-                self.assertEqual(worker.report()["action_capabilities"], sorted(ACTION_CAPABILITIES))
+                self.assertEqual(worker.report()["action_capabilities"], ["deploy", "station.read", "steer"])
                 self.assertEqual(worker.remote_command, "roamwatch-deploy 192.0.2.201 1514 8")
             with patch.dict(os.environ, OBSERVER_SYSLOG_PORT="5514", TELEMETRY_COLLECTOR_IP="", TELEMETRY_COLLECTOR_PORT=""):
                 worker = TelemetryWorker(self.executor)
