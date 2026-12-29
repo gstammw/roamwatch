@@ -1,6 +1,6 @@
 # Auftrag 06 / D6 — AP inventory and targeted maintenance (v0.5.0)
 
-Status (2026-12-28): D6.1 implemented; CI and the native collector smoke test passed. The real AP-to-monitor qualification is open. D6.2–D6.4 remain open. This scope supersedes commit 6839bc129c344ede81a5a3810ebcab1230955639.
+Status (2026-12-28): D6.1 implemented and qualified on the approved lab AP. CI, the native collector smoke test and the direct AP-to-monitor qualification passed. D6.2–D6.4 remain open. This scope supersedes commit 6839bc129c344ede81a5a3810ebcab1230955639.
 
 ## Product direction and release isolation
 
@@ -67,11 +67,19 @@ The station collector now emits a bounded version-1 system_inventory report at s
 
 CI [52289138084](https://github.com/gstammw/roamwatch/actions/runs/52289138084) on source 6e9bc3ee8ee1e5f370f8d35e840bdbf979ced5a7 passed all five jobs. Logs reviewed: both native source matrices collected 386 tests, 385 passed unprivileged and the single designated root-only test passed separately. All six added inventory tests, native container builds, isolated Compose relay and local multiarch index checks passed. Earlier runs failed on the exact expected regression count (380 vs expanded suite); the gate was updated to 386, not removed. No security release qualification is implied by a branch push.
 
-HEAD CI [52290137936](https://github.com/gstammw/roamwatch/actions/runs/52290137936) on source `41574a852b8ec23bd85bcb7c681d5542a29f27ab` also passed all five jobs.
+CI [52290137936](https://github.com/gstammw/roamwatch/actions/runs/52290137936) on source `41574a852b8ec23bd85bcb7c681d5542a29f27ab` also passed all five jobs.
 
 The maintainer ran [the native smoke test](../tests/check-ap-system-inventory.sh) on the selected OpenWrt lab AP using the collector from `6e9bc3ee8ee1e5f370f8d35e840bdbf979ced5a7` (SHA-256 `5cfe1df72f322bc6e5555fee2c173de31c50373dcf0af647869ca2144f799f26`). **PASS:** seven board fields matched, reported uptime was between the two native readings, and boot identity matched locally. The collector function ran without its main loop. No report was sent. The tested firmware was a snapshot and `owut` was absent. The native collector gate is complete for this device and collector revision.
 
-### D6.1 AP-to-monitor qualification — open
+### D6.1 AP-to-monitor qualification — PASS (2026-12-28)
+
+The verified collector and monitor were sourced from `41574a852b8ec23bd85bcb7c681d5542a29f27ab`. The collector SHA-256 was `5cfe1df72f322bc6e5555fee2c173de31c50373dcf0af647869ca2144f799f26`. The lab runner was based on `f88e80b94762cad3f15be176a6879a5c2f2567c2`, which passed [CI run 52323946774](https://github.com/gstammw/roamwatch/actions/runs/52323946774).
+
+The isolated monitor received exactly one native system inventory report directly from the approved lab AP over mTLS. The runner verified ingress, the SQLite snapshot and the authenticated status API before the browser check. The dashboard displayed **Authenticated AP report** and the system inventory. Current radio data was absent, as expected for a single inventory report. The maintainer confirmed the browser check, Docker lab cleanup and removal of the temporary AP OpenSSL directory.
+
+The approved test wrapper used the OpenSSL command-line utility from the official OpenWrt snapshot feed in a separate APK root under `/tmp`. The wrapper used BusyBox-compatible ASCII ranges for hostname case conversion and the OpenWrt package architecture.
+
+#### Procedure for repeat qualification
 
 Use the reviewed collector and a monitor built from the full source SHA above. Record the monitor image ID and the collector hash. Use a disposable lab instance with fresh private data and audit storage, a separate read-only configuration directory, a loopback-only browser endpoint with temporary credentials, and no Observer control channel or deploy capability. Never mount production volumes or credentials. Start with an empty `ap_system_inventory` table and confirm the web endpoint and intended ingress are ready.
 
@@ -81,7 +89,7 @@ For the approved temporary direct mTLS path, use [the opt-in lab runner](../test
 bash tests/check-ap-system-inventory-e2e.sh SOURCE_CLONE AP_SSH_TARGET AP_IPV4 SYSLOG_HOSTNAME LAB_IPV4
 ```
 
-The runner checks the actual AP address, syslog hostname and route before creating the monitor. It generates short-lived lab certificates, stages the sender only in AP temporary storage, verifies one admitted report against SQLite and the read API, and waits for manual browser confirmation on the host's loopback web port. For a remote lab host, forward that port through an existing SSH connection. The runner cleans up its own containers, volumes, network, image and temporary files. Shared build cache may remain. A Docker, SSH or TLS preflight failure leaves the hardware gate open.
+The runner checks the actual AP address, syslog hostname and route before creating the monitor. It generates short-lived lab certificates, stages the sender only in AP temporary storage, verifies one admitted report against SQLite and the read API, and waits for manual browser confirmation on the host's loopback web port. For a remote lab host, forward that port through an existing SSH connection. The runner cleans up its own containers, volumes, network, image and temporary files. Shared build cache may remain. A Docker, SSH or TLS preflight failure prevents qualification of that run.
 
 Prefer an existing authorized isolated transport. For a direct authenticated test, admit only the selected lab AP on the lab listener. Use the [existing mTLS ingress](ap-ingress.md), server certificate verification, a client certificate bound to the lab AP ID, and a private registry containing the matching certificate pin, syslog hostname and management IPv4 claim. The registry requires at least one radio declaration, although the AP-wide report carries no radio claims. Set its telemetry policy to `secure_required` and keep the plaintext listener unexposed. A temporary transport or AP-side changes require separate maintainer approval. Disposable lab trust material must stay separate from the active enrollment.
 
