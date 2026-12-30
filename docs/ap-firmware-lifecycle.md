@@ -55,6 +55,29 @@ Existing audited deployments with an unresolved pre-migration handoff or an old 
 
 The central protection covers Monitor/Observer work. The direct installer and the restricted SSH dispatcher acquire the same local AP lock. The updated dispatcher returns a distinct error status when its installer exits normally with an error. When either wrapper or its installer is interrupted, the local lock is retained for reconciliation. The local interruption guarantee requires the updated dispatcher on the device. The reboot action must use this lock and bind the management address to the enrolled AP before taking the reservation.
 
+### D6.2 AP-side reboot adapter and offline reconciliation
+
+Install the standalone AP adapter as the root-owned executable `/etc/roamwatch-reboot-v1` during explicitly approved enrollment. The reboot-only key requires a separate SSH key entry with that exact forced command and the standard forwarding and terminal restrictions. Bind its SSH transport to the approved AP host key. Keep the executable at its dedicated path so re-enrollment or rollback of the ordinary dispatcher at `/etc/roamwatch-ssh` cannot change the matching key's permissions.
+
+The role accepts exactly `roamwatch-boot-evidence` and `roamwatch-reboot <BOOT_ID>`. A boot probe returns the current Linux boot UUID. A reboot request must match that UUID under the same AP-local lock used by both deploy paths. The dispatcher calls the fixed OpenWrt procd reboot method. It keeps the lock once the native request is attempted. Exit status 0 indicates acceptance of the native request. Status 70 indicates an uncertain outcome. Completion requires an authenticated reconnect to the same pinned device with a new boot identity.
+
+List unresolved deployments from the audit database. Use the same audit volume as the Monitor.
+
+```sh
+python /app/monitor.py list-unresolved-deployments
+```
+
+For manual reconciliation, stop the Observer for this installation so it discards pending work, stop the Monitor and verify independently that the selected AP and its installer are idle. Run the command with the Monitor's service identity and its actual audit and Observer channel volumes. The command holds the same directory lock as the Monitor's private Observer listener. Its confirmation options record the operator's assertions about isolation and AP state.
+
+```sh
+python /app/monitor.py reconcile-deployment \
+  --ap AP_ADDRESS --job-id JOB_ID --confirm-offline --confirm-ap-idle
+```
+
+The audit transaction records reconciliation and releases only the reservation belonging to that command. It preserves the unknown outcome of the original deployment and leaves the job ineligible for delivery. AP-local lock recovery is a separate operator action after the same quiescence check. An authenticated definitive result can still resolve an earlier unresolved job through the ordinary Observer path.
+
+The adapter is a device-side prerequisite for D6.2. The Monitor approval route, AP-specific Observer enrollment and dispatch, and verified reconnect state remain separate implementation and device qualification gates.
+
 ## D6.3 — Native ASU trigger
 
 Functional reference: LuCI System / Attended Sysupgrade. Prefer supported owut CLI as a thin adapter rather than browser automation, custom ASU client, image pipeline or package inventory engine. Verify actual supported tool version and options on lab AP (owut not installed on every device; no silent package installation). Native check selects an explicitly displayed, compatible stable target; default to current supported stable release, not snapshots or an implicit incompatible major migration. Native upgrade requests image with the current installed package set and retains configuration. Standard ASU dependency resolution, renamed packages and release-required base package changes may affect the exact list; do not silently omit unavailable required packages. No version pin of old binaries. If required package unavailable/incompatible or native check/validation fails, abort, do not force. Accept replacement of a locally compiled standard package by target release's repository build of the same package name. No preservation of custom patches or same-name binary identity required; explicitly disclose before confirmation. This is not permission to force an unsupported device/profile, silently lose required packages, or weaken security gates.

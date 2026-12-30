@@ -363,13 +363,22 @@ class Server(BoundedRequests, socketserver.ThreadingUnixStreamServer):
 
 
 @contextmanager
+def lock_listener_directory():
+    """Exclude the listener and offline maintenance using the same channel volume."""
+    check_directory(SOCKET.parent)
+    directory = os.open(SOCKET.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(directory)
+
+
+@contextmanager
 def listener(apply, *, on_start):
     receiver = Receiver(identity(), apply)
     read_keys()
-    check_directory(SOCKET.parent)
-    directory = os.open(SOCKET.parent, os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with lock_listener_directory():
         if os.path.lexists(SOCKET):
             item = SOCKET.lstat()
             if not stat.S_ISSOCK(item.st_mode) or item.st_uid != MONITOR[0]:
@@ -388,8 +397,6 @@ def listener(apply, *, on_start):
                     server.stop()
             finally:
                 SOCKET.unlink(missing_ok=True)
-    finally:
-        os.close(directory)
 
 
 if __name__ == "__main__":

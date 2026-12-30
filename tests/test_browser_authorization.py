@@ -1,13 +1,15 @@
 import base64
 import hashlib
 import http.client
+import io
 import json
+import os
 import secrets
 import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from email.message import Message
 from pathlib import Path
 from unittest import TestCase
@@ -408,6 +410,95 @@ class BrowserAuthorizationTests(TestCase):
             self.audit.approve(self.alice, "disconnect", [("replay", scope, "fixture")], "request-one")
         self.assertIsNone(self.audit.get("replay"))
         self.check_legacy_deployment_results_and_expired_reservations()
+        self.check_offline_deployment_reconciliation()
+
+    def check_offline_deployment_reconciliation(self):
+        audit = CommandAudit(self.directory / "reconcile.db", 1)
+        audit.initialize()
+        ap, other = "192.0.2.10", "192.0.2.11"
+        scope, other_scope = self.policy.deploy_scope(ap), self.policy.deploy_scope(other)
+        audit.approve(self.alice, "deploy", [("finished", scope, "fixture")], None)
+        self.assertTrue(audit.transition("finished", "approved", "handed_off", "fixture"))
+        self.assertTrue(audit.transition("finished", "handed_off", "error", "fixture", "confirmed_finished"))
+        audit.approve(self.alice, "deploy", [("handed-off", scope, "fixture"),
+                                             ("other-reservation", other_scope, "fixture")], None)
+        self.assertTrue(audit.transition("handed-off", "approved", "handed_off", "fixture"))
+        with patch("command_audit.AP_EXCLUSIVE_ACTIONS", frozenset()):
+            audit.approve(self.alice, "deploy", [("legacy-error", other_scope, "fixture")], None)
+            self.assertTrue(audit.transition("legacy-error", "approved", "handed_off", "fixture"))
+            self.assertTrue(audit.transition("legacy-error", "handed_off", "error", "fixture"))
+        audit.approve(self.alice, "station.read", [("station-job", scope, "fixture")], None)
+        self.assertTrue(audit.transition("station-job", "approved", "handed_off", "fixture"))
+
+        channel = self.directory / "channel"
+        channel.mkdir()
+        channel.chmod(0o750)
+        self.enterContext(patch.multiple(monitor.observer_channel, SOCKET=channel / "exchange.sock",
+                                         MONITOR=(os.geteuid(), os.getegid())))
+        self.enterContext(patch.dict(os.environ, COMMAND_AUDIT_DB=str(audit.path), COMMAND_AUDIT_MAX_MIB="1"))
+        self.enterContext(patch.object(monitor, "initialize", side_effect=AssertionError("Monitor DB opened")))
+        self.enterContext(patch.object(monitor, "serve", side_effect=AssertionError("Monitor started")))
+
+        def cli(*args, error=None):
+            out, err = io.StringIO(), io.StringIO()
+            with patch("sys.argv", ["monitor.py", *args]), redirect_stdout(out), redirect_stderr(err):
+                if error is None:
+                    monitor.main()
+                else:
+                    with self.assertRaises(SystemExit) as failure:
+                        monitor.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn(error, err.getvalue())
+            return out.getvalue()
+
+        def reconcile(target, job, *confirmations, error=None):
+            return cli("reconcile-deployment", "--ap", target, "--job-id", job, *confirmations, error=error)
+
+        before = audit.export()
+        candidates = [json.loads(row) for row in cli("list-unresolved-deployments").splitlines()]
+        self.assertEqual([(row["ap"], row["job_id"], row["state"], row["reserved"]) for row in candidates],
+                         [(ap, "handed-off", "handed_off", True), (other, "legacy-error", "error", False)])
+        offline, idle = "--confirm-offline", "--confirm-ap-idle"
+        reconcile(ap, "handed-off", offline, error=idle)
+        reconcile(ap, "handed-off", idle, error=offline)
+        for target, job in ((other, "handed-off"), (ap, "finished"), (other, "other-reservation"), (ap, "station-job")):
+            reconcile(target, job, offline, idle, error="No unresolved deployment matches")
+        with monitor.observer_channel.lock_listener_directory():
+            reconcile(ap, "handed-off", offline, idle, error="channel is in use")
+
+        with audit.transaction() as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_resolution BEFORE INSERT ON audit_event WHEN NEW.state = 'reconciled'
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END
+            """)
+        reconcile(ap, "handed-off", offline, idle, error="Audit storage unavailable")
+        self.assertEqual(audit.get("handed-off")["state"], "handed_off")
+        with self.assertRaises(APActionBusy):
+            audit.approve(self.alice, "deploy", [("replacement", scope, "fixture")], None)
+        self.assertEqual(audit.export(), before)
+        with audit.transaction() as conn:
+            conn.execute("DROP TRIGGER reject_resolution")
+
+        for target, job in ((ap, "handed-off"), (other, "legacy-error")):
+            self.assertIn(job, reconcile(target, job, offline, idle))
+            reconcile(target, job, offline, idle, error="No unresolved deployment matches")
+            monitor.record_deployment_audit(audit, {"id": job, "ok": True})
+            self.assertEqual((audit.get(job)["state"], audit.get(job)["effect"]), ("reconciled", "unknown"))
+        self.assertFalse(cli("list-unresolved-deployments"))
+        records = [json.loads(row) for row in cli("export-command-audit").splitlines()[len(before):]]
+        self.assertEqual([(row["command_id"], row["actor"], row["decision"], row["reason"]) for row in records],
+                         [(job, f"local-uid:{os.geteuid()}", "reconciled", "operator_confirmed_ap_idle_offline")
+                          for job in ("handed-off", "legacy-error")])
+        with audit.transaction() as conn:
+            self.assertEqual([tuple(row) for row in conn.execute("SELECT ap, command_id FROM ap_reservation")],
+                             [(other, "other-reservation")])
+        audit.approve(self.alice, "deploy", [("replacement", scope, "fixture")], None)
+
+        missing = self.directory / "missing.db"
+        with patch.dict(os.environ, COMMAND_AUDIT_DB=str(missing)):
+            cli("list-unresolved-deployments", error="Unresolved deployment status unavailable")
+            reconcile(ap, "handed-off", offline, idle, error="Audit storage unavailable")
+        self.assertFalse(missing.exists())
 
     def check_legacy_deployment_results_and_expired_reservations(self):
         scope = self.policy.deploy_scope("192.0.2.10")

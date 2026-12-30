@@ -9,7 +9,8 @@ from pathlib import Path
 
 LOG = logging.getLogger("wifi-monitor.audit")
 AP_EXCLUSIVE_ACTIONS = frozenset({"deploy"})
-SCHEMA = """
+UNRESOLVED_AP_ACTION = "(state = 'handed_off' OR (state = 'error' AND effect = 'unobserved'))"
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS browser_request (
     id TEXT PRIMARY KEY
 );
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS ap_reservation (
     ap TEXT PRIMARY KEY NOT NULL, command_id TEXT UNIQUE NOT NULL REFERENCES command(id)
 );
 CREATE INDEX IF NOT EXISTS command_unresolved_ap_action ON command(action)
-    WHERE state = 'handed_off' OR (state = 'error' AND effect = 'unobserved');
+    WHERE {UNRESOLVED_AP_ACTION};
 CREATE TABLE IF NOT EXISTS audit_event (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, command_id TEXT,
     actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL,
@@ -65,9 +66,10 @@ class CommandAudit:
         self.bytes = budget_mib * 1024 * 1024
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, create=True):
+        path = self.path if create else self.path.resolve().as_uri() + "?mode=rw"
         try:
-            with closing(sqlite3.connect(self.path, timeout=0.25)) as conn:
+            with closing(sqlite3.connect(path, uri=not create, timeout=0.25)) as conn:
                 conn.row_factory = sqlite3.Row
                 if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                     raise AuditUnavailable("Audit rollback journal is unavailable")
@@ -117,8 +119,7 @@ class CommandAudit:
         placeholders = ", ".join("?" for _ in AP_EXCLUSIVE_ACTIONS)
         rows = conn.execute(f"""
             SELECT command.target FROM command LEFT JOIN ap_reservation ON ap_reservation.command_id = command.id
-            WHERE (command.state = 'handed_off' OR (command.state = 'error' AND command.effect = 'unobserved'))
-                AND command.action IN ({placeholders}) AND ap_reservation.command_id IS NULL
+            WHERE {UNRESOLVED_AP_ACTION} AND command.action IN ({placeholders}) AND ap_reservation.command_id IS NULL
         """, tuple(AP_EXCLUSIVE_ACTIONS))
         return {_stored_ap(row["target"]) for row in rows}
 
@@ -223,6 +224,43 @@ class CommandAudit:
                     "SELECT * FROM audit_event WHERE seq > ? ORDER BY seq LIMIT ?", (after, limit))]
         except sqlite3.Error as error:
             raise AuditUnavailable("Audit export unavailable") from error
+
+    def unresolved_deployments(self):
+        """List deployments that still block their AP, including older unreserved jobs."""
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+                conn.row_factory = sqlite3.Row
+                return [{"ap": _stored_ap(row["target"]), "job_id": row["id"], "state": row["state"],
+                         "effect": row["effect"], "created": row["created"], "reserved": row["ap"] is not None}
+                        for row in conn.execute(f"""
+                            SELECT command.*, ap_reservation.ap FROM command
+                            LEFT JOIN ap_reservation ON ap_reservation.command_id = command.id
+                            WHERE action = 'deploy' AND {UNRESOLVED_AP_ACTION}
+                            ORDER BY created, id
+                        """)]
+        except sqlite3.Error as error:
+            raise AuditUnavailable("Unresolved deployment status unavailable") from error
+
+    def reconcile_deployment(self, ap, command_id, *, operator, offline, ap_idle):
+        """Close one unresolved deployment after the local operator verifies both conditions."""
+        if offline is not True or ap_idle is not True:
+            raise ValueError("Offline dispatch and AP idleness must be confirmed separately")
+        ap = _ap_target({"ap": ap})
+        with self.transaction(create=False) as conn:
+            row = conn.execute(f"""
+                SELECT command.*, ap_reservation.ap FROM command
+                LEFT JOIN ap_reservation ON ap_reservation.command_id = command.id
+                WHERE id = ? AND action = 'deploy' AND {UNRESOLVED_AP_ACTION}
+            """, (command_id,)).fetchone()
+            if row is None or _stored_ap(row["target"]) != ap:
+                raise ValueError("No unresolved deployment matches this AP and job ID")
+            if row["ap"] is not None and row["ap"] != ap:
+                raise AuditUnavailable("AP reservation does not match the stored target")
+            # Keep the deployment effect unknown and distinguish this decision from an Observer result.
+            conn.execute("UPDATE command SET state = 'reconciled', effect = 'unknown' WHERE id = ?", (command_id,))
+            self.event(conn, command_id, operator, "deploy", row["target"], "reconciled",
+                       "operator_confirmed_ap_idle_offline", "reconciled", "unknown")
+            self._release_ap(conn, command_id)
 
 
 def record_disconnect_test(audit, policy, principal, command_id, scope, request_key):

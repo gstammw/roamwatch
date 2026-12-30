@@ -1724,6 +1724,19 @@ def main():
     export = imports.add_parser("export-command-audit")
     export.add_argument("--after", type=int, default=0)
     export.add_argument("--limit", type=int, default=500)
+    imports.add_parser("list-unresolved-deployments", help="List AP deployment conflicts from the local audit DB")
+    reconcile = imports.add_parser(
+        "reconcile-deployment", allow_abbrev=False, help="Close one unresolved AP deployment offline",
+        description="Use the same audit and private channel volumes as the deployment. Stop the Monitor and stop or "
+                    "exclusively isolate the Observer. Ensure it cannot deliver a pending reply or job during or "
+                    "after maintenance, then independently verify the AP is idle. A missing result does not "
+                    "establish AP idleness.")
+    reconcile.add_argument("--ap", required=True, help="Exact AP IPv4 address from the conflict list")
+    reconcile.add_argument("--job-id", required=True, help="Exact job ID from the conflict list")
+    reconcile.add_argument("--confirm-offline", action="store_true", required=True,
+                           help="Confirm the Monitor is stopped and the Observer cannot deliver pending work")
+    reconcile.add_argument("--confirm-ap-idle", action="store_true", required=True,
+                           help="Confirm an independent check found no pending or running deployment work on this AP")
     old_logs = imports.add_parser("import-logread")
     old_logs.add_argument("--ap", required=True)
     old_logs.add_argument("--timezone", default=str(TIMEZONE))
@@ -1736,6 +1749,23 @@ def main():
         audit = CommandAudit(os.environ.get("COMMAND_AUDIT_DB", "/audit/commands.sqlite3"))
         for event in audit.export(args.after, args.limit):
             print(event)
+        return
+    if args.command in ("list-unresolved-deployments", "reconcile-deployment"):
+        try:
+            audit = CommandAudit(os.environ.get("COMMAND_AUDIT_DB", "/audit/commands.sqlite3"),
+                                 int(os.environ.get("COMMAND_AUDIT_MAX_MIB", "32")))
+            if args.command == "list-unresolved-deployments":
+                for deployment in audit.unresolved_deployments():
+                    print(json.dumps(deployment, ensure_ascii=True))
+            else:
+                with observer_channel.lock_listener_directory():
+                    audit.reconcile_deployment(args.ap, args.job_id, operator=f"local-uid:{os.geteuid()}",
+                                               offline=args.confirm_offline, ap_idle=args.confirm_ap_idle)
+                print(f"Reconciled deployment {args.job_id} for {args.ap}")
+        except BlockingIOError:
+            parser.error("The Observer channel is in use. Stop the Monitor before reconciling.")
+        except (AuditUnavailable, OSError, ValueError) as error:
+            parser.error(str(error))
         return
     if args.command == "import-wlan-measurement":
         try:
