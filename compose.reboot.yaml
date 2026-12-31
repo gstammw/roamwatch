@@ -1,0 +1,29 @@
+services:
+  monitor:
+    environment:
+      AP_REBOOT: "1"
+      AP_REBOOT_TARGETS: /run/ap-reboot-targets.json
+    volumes:
+      - type: bind
+        source: "${ROAMWATCH_AP_REBOOT_TARGETS:?Set ROAMWATCH_AP_REBOOT_TARGETS to the reviewed enrollment file}"
+        target: /run/ap-reboot-targets.json
+        read_only: true
+        bind:
+          create_host_path: false
+  observer:
+    environment:
+      AP_REBOOT: "1"
+      AP_REBOOT_TARGETS: /run/ap-reboot-targets.json
+    volumes:
+      - type: bind
+        source: "${ROAMWATCH_AP_REBOOT_TARGETS:?Set ROAMWATCH_AP_REBOOT_TARGETS to the reviewed enrollment file}"
+        target: /run/ap-reboot-targets.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${ROAMWATCH_AP_REBOOT_SSH_DIR:?Set ROAMWATCH_AP_REBOOT_SSH_DIR to the separate staged SSH generation}"
+        target: /run/ap-reboot-ssh
+        read_only: true
+        bind:
+          create_host_path: false

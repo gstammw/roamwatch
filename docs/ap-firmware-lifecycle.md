@@ -76,6 +76,20 @@ python /app/monitor.py reconcile-deployment \
 
 The audit transaction records reconciliation and releases only the reservation belonging to that command. It preserves the unknown outcome of the original deployment and leaves the job ineligible for delivery. AP-local lock recovery is a separate operator action after the same quiescence check. An authenticated definitive result can still resolve an earlier unresolved job through the ordinary Observer path.
 
+### D6.2 Monitor and Observer integration
+
+The Access points view offers a single-device restart for an exact proxy grant on a currently enrolled AP. Opening the confirmation requests a fresh boot probe through the private Observer channel. The dialog displays the management address, site, expected service interruption and observed active client count when available. Confirm within 25 seconds of the probe. The confirmation is bound to the operator session, enrollment generation, host pin and boot ID. The Monitor rechecks the grant at handoff. An accepted request is handed off once, and the Observer repeats only read-only probes after the single reboot attempt.
+
+Keep the feature off unless the instance is explicitly approved. To configure an approved isolated instance:
+
+1. Select the private Observer channel and a proxy policy with MFA enabled. In its `aps` map enroll the exact management IPv4 and site. Add a separate grant such as `"reboot_grants": {"lab-operator": [{"ap": "192.0.2.23", "site": "lab"}]}` in the proxy policy. Existing view, ESS, steer and deploy grants provide no restart permission.
+2. Keep the enrollment JSON out of Git. Map each management address to `{"generation": "lab-gen-01", "pin": "SHA256:..."}` using the independently verified Ed25519 host-key fingerprint from the AP. Each address needs a distinct host pin. Replace the generation when re-enrolling. Use only a separate key authorized by the dedicated AP adapter. Stage it with the existing Observer SSH staging procedure into a **separate** runtime generation. Its `known_hosts` needs exact `IPv4 ssh-ed25519 key` entries, one per line. Keep the root-owned forced-command path and SSH restrictions described above.
+3. Append `compose.reboot.yaml` to the approved Compose configuration and set `ROAMWATCH_AP_REBOOT_TARGETS` to the absolute enrollment file and `ROAMWATCH_AP_REBOOT_SSH_DIR` to the separate staged directory. The overlay mounts the enrollment file read-only for both services and the SSH files read-only for the Observer only. Both services must be on the audited build. Verify the effective configuration before starting the isolated instance.
+
+The Observer verifies the same host pin and baseline before the single attempted dispatch. Completion requires an authenticated reconnect with a valid changed boot ID within the 120-second window. An accepted command without that evidence is unresolved, as is a lost result. The audit keeps the reservation across Monitor restarts and the Observer never retries the mutation. Check status and the audit before starting another operation. The local offline tools `list-unresolved-reboots` and `reconcile-reboot` use the same exact AP/job check, independent idle verification and offline prerequisite as deployment reconciliation.
+
+An application or input-only test cannot qualify a device. Native Dropbear enrollment, the AP reconnect and a separately approved physical restart are part of lab qualification.
+
 The adapter is a device-side prerequisite for D6.2. The Monitor approval route, AP-specific Observer enrollment and dispatch, and verified reconnect state remain separate implementation and device qualification gates.
 
 ## D6.3 — Native ASU trigger

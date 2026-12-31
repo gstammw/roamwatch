@@ -30,6 +30,8 @@ import wlan_probe
 import wlan_results
 from observer_actions import observer_supports, valid_action_capabilities
 from clients import METRIC_TTL, TELEMETRY, FritzInventory, StationMetrics, VendorLookup, canonical_mac, integer_text
+from ap_maintenance import ACTION as AP_REBOOT, JOB_ID as REBOOT_JOB_ID, PROTOCOL as MAINTENANCE_PROTOCOL, canonical_ap, matches
+from ap_reboot_requests import RebootRequests
 from deployments import (HOSTAPD_INTERFACE, SIGHTING_MAX_AGE, STATION_TIMEOUT, Deployments, agent_reports, agent_version, connected_nodes,
                          deployment_action, initialize_deployments, prune_actions, read_observer, record_action, station_candidates,
                          steering_block_reason, target_association_observed)
@@ -1125,6 +1127,14 @@ class WebHandler(BaseHTTPRequestHandler):
         if url.path == "/api/station-details":
             self.station_details(parse_qs(url.query))
             return
+        if url.path == "/api/ap-reboots":
+            try:
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
+            except ValueError:
+                self.send_json(400, {"error": "Invalid AP reboot status request."})
+            else:
+                self.reboot_status(query)
+            return
         action = ("station.read" if url.path in {"/api/btm-dialogs", "/api/roam-diagnostics", "/api/wlan-measurements",
                                                 "/api/statistics", "/api/logs", "/api/events"}
                   else "view")
@@ -1144,11 +1154,18 @@ class WebHandler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             topology = query.get("view") == ["aps"]
             station_read = self.can("station.read")
-            self.send_json(200, read_overview(self.server.aliases, self.server.observer_enabled,
-                                              self.server.fritz, self.server.vendors, self.server.deployments,
-                                              include_clients=station_read and not topology and query.get("clients") != ["0"],
-                                              include_topology=topology, include_client_names=station_read,
-                                              can_offer_target=self.can_offer_target))
+            status = read_overview(self.server.aliases, self.server.observer_enabled,
+                                   self.server.fritz, self.server.vendors, self.server.deployments,
+                                   include_clients=station_read and not topology and query.get("clients") != ["0"],
+                                   include_topology=topology, include_client_names=station_read,
+                                   can_offer_target=self.can_offer_target)
+            maintenance = getattr(self.server, "maintenance", None)
+            if topology and maintenance is not None and maintenance.enrollment.enabled:
+                targets = set(maintenance.available(self.principal, self.reboot_snapshot()))
+                for ap in status["access_points"]:
+                    if len(ap["ips"]) == 1 and ap["ips"][0] in targets:
+                        ap["can_reboot"] = True
+            self.send_json(200, status)
         elif url.path == "/api/deployments":
             with database() as conn:
                 status = deployment_overview(conn, self.server.aliases, self.server.deployments,
@@ -1252,7 +1269,83 @@ class WebHandler(BaseHTTPRequestHandler):
         if self.path == "/api/station-details":
             self.enqueue_station_details()
             return
+        if self.path == "/api/ap-reboots":
+            self.enqueue_reboot()
+            return
         self.send_json(404, {"error": "Not found"})
+
+    def reboot_snapshot(self):
+        with database() as conn:
+            row, age = read_observer(conn)
+            if row is not None and age <= min(15, self.server.deployments.freshness):
+                return json.loads(row["snapshot"])
+        return {}
+
+    def reboot_service(self):
+        maintenance = getattr(self.server, "maintenance", None)
+        if maintenance is None or not maintenance.enrollment.enabled:
+            self.send_json(404, {"error": "AP reboot is disabled."})
+            return None
+        return maintenance
+
+    def reboot_status(self, query):
+        maintenance = self.reboot_service()
+        if maintenance is None:
+            return
+        if not query:
+            self.send_json(200, {"targets": maintenance.available(self.principal, self.reboot_snapshot())})
+            return
+        if (set(query) != {"ap", "id"} or any(len(values) != 1 for values in query.values())
+                or not matches(REBOOT_JOB_ID, query["id"][0])):
+            self.send_json(400, {"error": "Invalid AP reboot status request."})
+            return
+        scope = self.policy.reboot_scope(self.principal, query["ap"][0])
+        if scope is None:
+            self.denied(AP_REBOOT)
+            return
+        try:
+            status, body = maintenance.status(self.principal, scope, query["id"][0], self.reboot_snapshot())
+        except AuditUnavailable:
+            self.send_json(503, {"error": "AP reboot status is temporarily unavailable."})
+        else:
+            if body.get("state") == "ready":
+                body["name"] = self.server.aliases.get(scope["ap"])
+            self.send_json(status, body)
+
+    def enqueue_reboot(self):
+        if not self.authorize() or not self.check_origin_and_csrf(AP_REBOOT):
+            return
+        maintenance = self.reboot_service()
+        if maintenance is None:
+            return
+        try:
+            payload = self.command_payload()
+            if not isinstance(payload, dict) or set(payload) not in ({"ap"}, {"ap", "confirm"}):
+                raise ValueError("Invalid AP reboot request")
+            ap = canonical_ap(payload["ap"])
+            if "confirm" in payload and not matches(REBOOT_JOB_ID, payload["confirm"]):
+                raise ValueError("Invalid AP reboot confirmation")
+        except PermissionError:
+            self.denied(AP_REBOOT, "request_binding", command=True)
+            return
+        except (ValueError, UnicodeError, TimeoutError, RecursionError):
+            self.send_json(400, {"error": "Invalid AP reboot request."})
+            return
+        scope = self.policy.reboot_scope(self.principal, ap)
+        if scope is None:
+            self.denied(AP_REBOOT, command=True, target={"ap": ap})
+            return
+        snapshot = self.reboot_snapshot()
+        try:
+            if "confirm" in payload:
+                status, body = maintenance.confirm(self.principal, scope, payload["confirm"], snapshot, self.assertion[1])
+            else:
+                status, body = maintenance.prepare(self.principal, scope, snapshot)
+        except APActionBusy:
+            status, body = 409, {"error": "An AP already has a reserved or unresolved operation."}
+        if status != 202:
+            self.audit.deny(self.principal, AP_REBOOT, "reboot_unavailable", scope)
+        self.send_json(status, body)
 
     def station_details(self, query):
         deployments = self.server.deployments
@@ -1593,11 +1686,12 @@ def record_deployment_audit(audit, result):
         audit.transition(result["id"], "handed_off", "handed_off", "observer_result_uncertain", "unknown")
 
 
-def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None):
+def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None, maintenance=None):
     if (not all(isinstance(snapshot.get(k), dict) for k in ("remote_info", "get_clients"))
             or not valid_action_capabilities(snapshot.get("action_capabilities"))):
         raise ValueError("Invalid snapshot")
-    retained = {k: v for k, v in snapshot.items() if k not in ("station_result", "deploy_result")}
+    retained = {k: v for k, v in snapshot.items() if k not in (
+        "station_result", "deploy_result", "maintenance_result")}
     payload = json.dumps(retained, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     result_audit_error = None
     try:
@@ -1622,21 +1716,22 @@ def observer_exchange(deployments, snapshot, sampled, *, audit=None, policy=None
                     audit, command_id, state, **kwargs)
             try:
                 job = deployments.exchange(conn, snapshot, now, authorize=authorize, on_result=on_deploy_result)
-            except AuditUnavailable as error:
-                # The authenticated observation is useful even while the result audit is unavailable.
-                result_audit_error = error
-            else:
                 station = deployments.exchange_station_query(
                     conn, snapshot, now, sample_age=age, authorize=authorize, on_result=on_station_result)
                 reply = {"ok": True, "deployment": job, "station_query": station}
+                if snapshot.get(MAINTENANCE_PROTOCOL) is True:
+                    reply["maintenance"] = maintenance.exchange(snapshot, now) if maintenance is not None else None
                 observer_channel.encode(reply, observer_channel.MAX_REPLY)
+            except AuditUnavailable as error:
+                # The authenticated observation is useful even while the result audit is unavailable.
+                result_audit_error = error
     except sqlite3.OperationalError as error:
         if is_storage_error(error):
             record_storage(error=error.sqlite_errorname)
         raise
     if result_audit_error is not None:
         # No acknowledgement or new job. The Observer retains the result for a later exchange.
-        raise OSError("Deployment result audit unavailable") from result_audit_error
+        raise OSError("AP action audit unavailable") from result_audit_error
     return reply
 
 
@@ -1691,8 +1786,9 @@ def serve():
                            max(30, int(os.environ.get("FRITZBOX_INTERVAL", "90"))))
     stop = threading.Event()
     deployments = Deployments(enabled and os.environ.get("TELEMETRY_DEPLOY") == "1", ACTION_MAX_AGE)
+    maintenance = RebootRequests(enabled, observer_channel.identity().decode("ascii") if enabled else "", audit, policy)
     channel = (observer_channel.listener(lambda data, stamp: observer_exchange(
-                                             deployments, data, stamp, audit=audit, policy=policy),
+                                             deployments, data, stamp, audit=audit, policy=policy, maintenance=maintenance),
                                          on_start=reset_observer) if enabled else nullcontext())
     with channel, ap_receivers() as registry, WebServer(
         (bind, http_port), WebHandler, max_connections=int(os.environ.get("WEB_MAX_CONNECTIONS", "32"))
@@ -1703,6 +1799,7 @@ def serve():
         web.registry = registry
         web.observer_enabled = enabled
         web.deployments = deployments
+        web.maintenance = maintenance
         web.aliases = aliases
         web.vendors = vendors
         web.fritz = fritz
@@ -1724,19 +1821,21 @@ def main():
     export = imports.add_parser("export-command-audit")
     export.add_argument("--after", type=int, default=0)
     export.add_argument("--limit", type=int, default=500)
-    imports.add_parser("list-unresolved-deployments", help="List AP deployment conflicts from the local audit DB")
-    reconcile = imports.add_parser(
-        "reconcile-deployment", allow_abbrev=False, help="Close one unresolved AP deployment offline",
-        description="Use the same audit and private channel volumes as the deployment. Stop the Monitor and stop or "
-                    "exclusively isolate the Observer. Ensure it cannot deliver a pending reply or job during or "
-                    "after maintenance, then independently verify the AP is idle. A missing result does not "
-                    "establish AP idleness.")
-    reconcile.add_argument("--ap", required=True, help="Exact AP IPv4 address from the conflict list")
-    reconcile.add_argument("--job-id", required=True, help="Exact job ID from the conflict list")
-    reconcile.add_argument("--confirm-offline", action="store_true", required=True,
-                           help="Confirm the Monitor is stopped and the Observer cannot deliver pending work")
-    reconcile.add_argument("--confirm-ap-idle", action="store_true", required=True,
-                           help="Confirm an independent check found no pending or running deployment work on this AP")
+    for action in ("deployment", "reboot"):
+        listing = imports.add_parser(f"list-unresolved-{action}s", help=f"List unresolved AP {action} jobs")
+        kind = "deploy" if action == "deployment" else AP_REBOOT
+        listing.set_defaults(reconcile_action=kind, list_unresolved=True)
+        reconcile = imports.add_parser(
+            f"reconcile-{action}", allow_abbrev=False, help=f"Close one unresolved AP {action} offline",
+            description="Use the same audit and private channel volumes. Stop the Monitor and stop or exclusively "
+                        "isolate the Observer so it cannot deliver pending work, then independently verify AP idleness.")
+        reconcile.set_defaults(reconcile_action=kind, list_unresolved=False)
+        reconcile.add_argument("--ap", required=True, help="Exact AP IPv4 address from the conflict list")
+        reconcile.add_argument("--job-id", required=True, help="Exact job ID from the conflict list")
+        reconcile.add_argument("--confirm-offline", action="store_true", required=True,
+                               help="Confirm the Monitor is stopped and the Observer cannot deliver pending work")
+        reconcile.add_argument("--confirm-ap-idle", action="store_true", required=True,
+                               help="Confirm an independent check found no pending or running AP maintenance")
     old_logs = imports.add_parser("import-logread")
     old_logs.add_argument("--ap", required=True)
     old_logs.add_argument("--timezone", default=str(TIMEZONE))
@@ -1750,18 +1849,20 @@ def main():
         for event in audit.export(args.after, args.limit):
             print(event)
         return
-    if args.command in ("list-unresolved-deployments", "reconcile-deployment"):
+    if hasattr(args, "reconcile_action"):
         try:
             audit = CommandAudit(os.environ.get("COMMAND_AUDIT_DB", "/audit/commands.sqlite3"),
                                  int(os.environ.get("COMMAND_AUDIT_MAX_MIB", "32")))
-            if args.command == "list-unresolved-deployments":
-                for deployment in audit.unresolved_deployments():
-                    print(json.dumps(deployment, ensure_ascii=True))
+            if args.list_unresolved:
+                for operation in audit.unresolved_deployments(action=args.reconcile_action):
+                    print(json.dumps(operation, ensure_ascii=True))
             else:
                 with observer_channel.lock_listener_directory():
                     audit.reconcile_deployment(args.ap, args.job_id, operator=f"local-uid:{os.geteuid()}",
-                                               offline=args.confirm_offline, ap_idle=args.confirm_ap_idle)
-                print(f"Reconciled deployment {args.job_id} for {args.ap}")
+                                               offline=args.confirm_offline, ap_idle=args.confirm_ap_idle,
+                                               action=args.reconcile_action)
+                action = "reboot" if args.reconcile_action == AP_REBOOT else "deployment"
+                print(f"Reconciled {action} {args.job_id} for {args.ap}")
         except BlockingIOError:
             parser.error("The Observer channel is in use. Stop the Monitor before reconciling.")
         except (AuditUnavailable, OSError, ValueError) as error:

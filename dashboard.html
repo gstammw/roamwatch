@@ -279,6 +279,11 @@ python3 prepare-ap-telemetry-deploy.py &lt;MANAGEMENT-IP&gt; &lt;AP-NAME&gt; --j
 </details>
 </section>
 </main>
+<dialog class="station-dialog" id="reboot-dialog" aria-labelledby="reboot-title">
+<div class="topline"><h2 id="reboot-title">Restart access point</h2><form method="dialog"><button>Close</button></form></div>
+<p id="reboot-status" role="status"></p>
+<button id="reboot-confirm" type="button" hidden>Restart access point</button>
+</dialog>
 <dialog class="station-dialog" id="station-dialog" aria-labelledby="station-title">
 <div class="topline"><h2 id="station-title">Station details</h2><form method="dialog"><button>Close</button></form></div>
 <p id="station-name" class="muted"></p>
@@ -1693,6 +1698,104 @@ function showSystemInventory(parent, inventory, ips) {
         addText(fields, 'dd', value ?? 'Not reported');
     }
 }
+const rebootJobs = new Map();
+async function showReboot(ap) {
+    const dialog = field('reboot-dialog');
+    const status = field('reboot-status');
+    const button = field('reboot-confirm');
+    const address = ap.ips[0];
+    let active = true;
+    let approved = false;
+    dialog.onclose = () => { active = false; };
+    button.hidden = true;
+    status.textContent = 'Checking the enrolled device ' + ap.name + ' (' + address + ')…';
+    dialog.showModal();
+    const submit = async (payload, csrf) => {
+        const response = await fetch('/api/ap-reboots', {
+            method:'POST', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf},
+            body:JSON.stringify(payload)
+        });
+        const body = await response.json();
+        if (!response.ok) {
+            const error = new Error(body.error || 'HTTP ' + response.status);
+            error.status = response.status;
+            throw error;
+        }
+        return body;
+    };
+    const poll = async (url, pending, seconds) => {
+        const deadline = Date.now() + seconds * 1000;
+        while (active && Date.now() < deadline) {
+            const result = await get(url);
+            if (!pending.includes(result.state)) return result;
+            await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        return {state:'unknown'};
+    };
+    const showResult = async url => {
+        status.textContent = 'Waiting for an authenticated reconnect…';
+        const result = await poll(url, ['approved', 'handed_off'], 165);
+        if (!active) return;
+        if (['success', 'error', 'blocked', 'expired', 'reconciled', 'ready', 'probe_failed'].includes(result.state)) {
+            rebootJobs.delete(address);
+        }
+        status.textContent = ({
+            success:'Restart verified by the device’s new boot identity.',
+            error:'The restart did not start.',
+            blocked:'The restart was blocked before handoff.',
+            expired:'The restart approval expired before handoff.',
+            ready:'No restart approval was recorded.',
+            probe_failed:'No restart approval was recorded.',
+            reconciled:'The operator reconciled the request. Its effect remains unknown.'
+        })[result.state] || 'Restart outcome unknown. Check the device before another operation.';
+    };
+    try {
+        if (rebootJobs.has(address)) {
+            await showResult(rebootJobs.get(address));
+            return;
+        }
+        const {csrf} = await get('/api/session');
+        if (!active) return;
+        const {id} = await submit({ap:address}, csrf);
+        const url = '/api/ap-reboots?' + new URLSearchParams({ap:address, id});
+        const preview = await poll(url, ['probing'], 30);
+        if (!active) return;
+        if (preview.state !== 'ready') {
+            status.textContent = 'Could not verify the current boot identity.';
+            return;
+        }
+        const label = preview.name ? `${preview.name} (${address})` : address;
+        status.textContent = `${label}, site ${preview.site}. A restart interrupts Wi-Fi service. ` +
+            (preview.active_clients == null ? 'Active client count unavailable.' :
+                `${preview.active_clients} active client(s) observed.`);
+        button.hidden = false;
+        button.onclick = async () => {
+            if (!active) return;
+            button.hidden = true;
+            status.textContent = 'Submitting the confirmed restart…';
+            try {
+                approved = true;
+                rebootJobs.set(address, url);
+                await submit({ap:address, confirm:id}, csrf);
+                if (!active) return;
+                await showResult(url);
+            } catch (error) {
+                if (error.status && error.status < 500) rebootJobs.delete(address);
+                if (active) status.textContent = error.message + (rebootJobs.has(address)
+                    ? ' Reopen this dialog to check the request status.' : '');
+            }
+        };
+        const expires = Math.max(0, preview.expires * 1000 - Date.now());
+        setTimeout(() => {
+            if (active && !approved) {
+                button.hidden = true;
+                status.textContent = 'The restart confirmation expired.';
+            }
+        }, expires);
+    } catch (error) {
+        if (active) status.textContent = error.message;
+    }
+}
 function showTopology(aps) {
     const state = field('radio-state');
     const count = aps.reduce((total, ap) => total + ap.radios.length, 0);
@@ -1717,6 +1820,11 @@ function showTopology(aps) {
         const systemDetails = group.querySelectorAll('details')[1];
         systemDetails.dataset.ap = details.dataset.ap + ' · system';
         systemDetails.open = expanded.has(systemDetails.dataset.ap);
+        if (ap.can_reboot) {
+            const reboot = addText(group, 'button', 'Restart access point');
+            reboot.type = 'button';
+            reboot.onclick = () => showReboot(ap);
+        }
         if (!ap.radios.length) {
             addText(group, 'p', 'No current radio data.', 'muted');
             continue;

@@ -59,7 +59,7 @@ COPY --from=build /usr/local/lib/*.so* /rootfs/usr/local/lib/
 COPY --from=build /usr/local/bin/ubus /rootfs/usr/local/bin/
 COPY --from=build /usr/local/sbin/ubusd /usr/local/sbin/usteerd /rootfs/usr/local/sbin/
 COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/*.txt /rootfs/usr/share/doc/roamwatch/
-COPY observer.py tls_relay.py telemetry_worker.py syslog_server.py observer_channel.py observer_actions.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init /rootfs/app/
+COPY observer.py tls_relay.py telemetry_worker.py syslog_server.py observer_channel.py observer_actions.py ap_maintenance.py ap_reboot_worker.py wifi.py ap-station-telemetry.sh ap-station-telemetry.init /rootfs/app/
 COPY --chown=0:0 observer-ubus-acl.json /rootfs/etc/roamwatch/ubus-acl.d/observer.json
 RUN chmod 644 /rootfs/app/*.py /rootfs/app/ap-station-telemetry.sh /rootfs/app/ap-station-telemetry.init /rootfs/usr/share/doc/roamwatch/* \
     && chmod 755 /rootfs/app /rootfs/etc/roamwatch /rootfs/etc/roamwatch/ubus-acl.d /rootfs/usr/share/doc/roamwatch \

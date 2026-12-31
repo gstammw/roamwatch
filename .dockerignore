@@ -5,6 +5,9 @@
 !browser_security.py
 !command_audit.py
 !ap_ingress.py
+!ap_maintenance.py
+!ap_reboot_requests.py
+!ap_reboot_worker.py
 !roam_events.py
 !roam_diagnostics.py
 !btm_dialogs.py

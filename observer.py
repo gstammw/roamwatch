@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from ap_reboot_worker import RebootWorker
 from observer_channel import Client, OBSERVER
 from syslog_server import LimitedSyslogServer, RELAY_SOCKET
 from telemetry_worker import TelemetryWorker
@@ -143,10 +144,12 @@ def main():
         management_syslog(),
         management_tls(),
         ThreadPoolExecutor(max_workers=2) as executor,
+        ThreadPoolExecutor(max_workers=1) as maintenance_executor,
         subprocess.Popen(["ubusd", "-A", UBUS_ACL_DIR]) as bus,
     ):
         try:
             worker = TelemetryWorker(executor)
+            maintenance = RebootWorker(maintenance_executor, client.name.decode("ascii"))
             for _ in range(30):
                 if bus.poll() is not None:
                     raise RuntimeError("ubusd wurde beendet")
@@ -169,8 +172,11 @@ def main():
                             snapshot = {method: ubus(method) for method in ("remote_info", "get_clients")}
                             snapshot["syslog_relay"] = syslog_relay_status(relay_enabled)
                             deployment = worker.report()
-                            response = client.exchange({**snapshot, **deployment}, sampled)
+                            reboot = maintenance.report()
+                            response = client.exchange({**snapshot, **deployment, **reboot}, sampled)
                             worker.receive(deployment, response.get("deployment"), response.get("station_query"))
+                            if "maintenance" in response:
+                                maintenance.receive(reboot, response["maintenance"])
                             if failed:
                                 LOG.info("Monitor wieder erreichbar")
                             failed = 0

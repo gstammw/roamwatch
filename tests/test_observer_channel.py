@@ -210,6 +210,22 @@ class ChannelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "proof"):
                 receiver.read(b"b"*32, time.monotonic()+1)
 
+    def test_maintenance_reply_requires_explicit_negotiation(self):
+        with self.connection() as (sock, _):
+            session = self.open(sock)
+            self.assertEqual(session.exchange(SNAPSHOT, time.monotonic_ns()), REPLY)
+            self.assertEqual(session.exchange(dict(SNAPSHOT, maintenance_v1=True), time.monotonic_ns()),
+                             dict(REPLY, maintenance=None))
+        old = channel.Receiver(NAME, lambda snapshot, sampled: REPLY)
+        with self.connection(old) as (sock, _):
+            session = self.open(sock)
+            self.assertEqual(session.exchange(dict(SNAPSHOT, maintenance_v1=True), time.monotonic_ns()), REPLY)
+        incompatible = channel.Receiver(NAME, lambda snapshot, sampled: dict(REPLY, maintenance=None))
+        with self.connection(incompatible) as (sock, _):
+            session = self.open(sock)
+            with self.assertRaisesRegex(ValueError, "Unexpected monitor response"):
+                session.exchange(SNAPSHOT, time.monotonic_ns())
+
     def test_frame_limits_and_invalid_payloads(self):
         with self.connection() as (sock, errors):
             self.open(sock)

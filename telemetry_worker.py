@@ -24,23 +24,24 @@ BTM_CACHE_MAX_AGE_MS = 86_400_000
 BTM_CACHE_TIMING_MARGIN_MS = 1000
 
 
-def ssh_readiness():
+def ssh_readiness(directory=None):
     """Check the immutable runtime generation, never the enrollment directory."""
+    directory = SSH_DIR if directory is None else directory
     owner = (OBSERVER_ID, OBSERVER_ID)
     if (os.geteuid(), os.getegid()) != owner:
         return "SSH disabled: unexpected observer identity."
     try:
-        folder = SSH_DIR.lstat()
+        folder = directory.lstat()
         if (not stat.S_ISDIR(folder.st_mode) or stat.S_IMODE(folder.st_mode) != 0o700
                 or (folder.st_uid, folder.st_gid) != owner):
             return "SSH disabled: check runtime directory owner, mapping and mode 0700."
-        if not os.statvfs(SSH_DIR).f_flag & os.ST_RDONLY:
+        if not os.statvfs(directory).f_flag & os.ST_RDONLY:
             return "SSH disabled: runtime directory must be mounted read-only."
         required = {"id_ed25519", "known_hosts"}
-        if set(os.listdir(SSH_DIR)) != required:
+        if set(os.listdir(directory)) != required:
             return "SSH disabled: runtime directory must contain only the key and host pins."
         for name in sorted(required):
-            path = SSH_DIR / name
+            path = directory / name
             meta = path.lstat()
             if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
                     or (meta.st_uid, meta.st_gid) != owner or not meta.st_size
@@ -258,14 +259,15 @@ def parse_station(output, mac, iface=None):
     return None
 
 
-def ssh_command(address, command):
+def ssh_command(address, command, *, directory=None):
+    directory = SSH_DIR if directory is None else directory
     return ["ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
             "-o", "PreferredAuthentications=publickey", "-o", "IdentityAgent=none",
             "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", f"UserKnownHostsFile={SSH_DIR / 'known_hosts'}", "-o", "IdentitiesOnly=yes",
-            "-i", str(SSH_DIR / "id_ed25519"), f"root@{address}", command]
+            "-o", f"UserKnownHostsFile={directory / 'known_hosts'}", "-o", "IdentitiesOnly=yes",
+            "-i", str(directory / "id_ed25519"), f"root@{address}", command]
 
 
 class TelemetryWorker:

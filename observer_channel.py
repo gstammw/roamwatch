@@ -19,6 +19,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ap_maintenance import PROTOCOL as MAINTENANCE_PROTOCOL
 from syslog_server import BoundedRequests
 
 LOG = logging.getLogger("observer-channel")
@@ -219,10 +220,12 @@ class Session:
         deadline = time.monotonic() + IO_SECONDS
         tag = self.write(snapshot, sampled, b"", deadline)
         response, _, stamp = self.read(tag, deadline)
-        if (stamp != sampled or response.get("ok") is not True
-                or set(response) != {"ok", "deployment", "station_query"}
+        fields = {"ok", "deployment", "station_query"}
+        valid_shape = set(response) == fields or (
+            snapshot.get(MAINTENANCE_PROTOCOL) is True and set(response) == fields | {"maintenance"})
+        if (stamp != sampled or response.get("ok") is not True or not valid_shape
                 or any(job is not None and not isinstance(job, dict)
-                       for job in (response["deployment"], response["station_query"]))):
+                       for key, job in response.items() if key != "ok")):
             raise ValueError("Unexpected monitor response")
         remaining(deadline)
         self.seq += 1

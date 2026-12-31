@@ -99,6 +99,97 @@ class BrowserAuthorizationTests(TestCase):
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
 
+    def test_explicit_reboot_preview_dispatch_and_authenticated_effect(self):
+        ap, foreign = "192.0.2.10", "192.0.2.11"
+        host = {"generation": "fixture-generation", "pin": "SHA256:" + "A" * 43}
+        enrollment = self.directory / "reboot.json"
+        enrollment.write_text(json.dumps({ap: host}), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"AP_REBOOT": "1", "AP_REBOOT_TARGETS": str(enrollment)}))
+        self.config["reboot_grants"] = {"alice": [{"ap": ap, "site": "one"}]}
+        self.start_http()
+        policy = self.server.browser_policy
+        self.server.maintenance = monitor.RebootRequests(True, "fixture-observer", self.audit, policy)
+        principal = Principal("alice", "fixture-session-signed-ok", "proxy")
+        deploy = self.server.deployments
+        first_boot = "4ea1fe43-cc2c-4cce-b9f0-d01382c9a860"
+        next_boot = "28324a83-7f6a-4a14-9df5-cbb10d85540c"
+        legacy = {**self.snapshot, "get_clients": {"02:11:22:33:44:55": {self.node: {"connected": 1}}},
+                  "action_capabilities": []}
+        snapshot = {**legacy, "maintenance_v1": True, "maintenance_targets": {ap: host}, "maintenance_idle": True}
+        endpoint = "/api/ap-reboots"
+
+        def exchange(sample, **kwargs):
+            return monitor.observer_exchange(deploy, sample, time.monotonic_ns(), audit=self.audit, policy=policy,
+                                             maintenance=kwargs.get("maintenance", self.server.maintenance))
+
+        def submit(payload, actor=principal, signed_body=None):
+            return self.http("POST", endpoint, body=json.dumps(payload), signed_body=signed_body,
+                             subject=actor.actor, session=actor.session,
+                             headers={"Origin": policy.origin, "Content-Type": "application/json",
+                                      "X-CSRF-Token": policy.csrf(actor)})
+
+        def result(job, outcome, dispatched, boot):
+            return {**snapshot, "maintenance_result": {"job": job, "outcome": outcome, "dispatch": dispatched,
+                                                      "boot_id": boot, "sampled_ns": time.monotonic_ns()}}
+
+        self.assertNotIn("maintenance", exchange(legacy))
+        self.assertEqual(submit({"ap": ap})[0], 409)
+        self.assertIsNone(exchange(snapshot)["maintenance"])
+        self.assertEqual(self.http("GET", endpoint), (200, {"targets": [ap]}))
+        self.assertEqual(submit({"ap": foreign})[0], 403)
+        self.assertEqual(submit({"ap": ap}, Principal("bob", principal.session, "proxy"))[0], 403)
+        self.assertEqual(submit({"ap": ap}, signed_body="{}")[0], 403)
+        status, preview = submit({"ap": ap})
+        self.assertEqual(status, 202)
+        request_id = preview["id"]
+        details = f"{endpoint}?ap={ap}&id={request_id}"
+        confirmation = {"ap": ap, "confirm": request_id}
+        self.assertEqual(submit(confirmation)[0], 409)
+        self.assertIsNone(self.audit.get(request_id))
+        probe = exchange(snapshot)["maintenance"]
+        self.assertEqual((probe["op"], probe["id"]), ("probe", request_id))
+        self.assertIsNone(exchange(result(probe, "probe", "none", first_boot))["maintenance"])
+        status, prepared = self.http("GET", details)
+        self.assertEqual((status, prepared["state"], prepared["active_clients"]), (200, "ready", 1))
+        self.assertEqual(self.http("GET", details, session="other-fixture-session-signed")[0], 404)
+        self.assertEqual(submit(confirmation, Principal("alice", "other-fixture-session-signed", "proxy"))[0], 409)
+
+        deploy_scope = policy.deploy_scope(ap)
+        self.audit.approve(principal, "deploy", [("deploy-one", deploy_scope, "fixture")], None)
+        self.assertEqual(submit(confirmation)[0], 409)
+        self.audit.transition("deploy-one", "approved", "blocked", "fixture")
+        self.assertEqual(submit(confirmation)[0], 202)
+        self.assertEqual(submit(confirmation)[0], 409)
+        with self.assertRaises(APActionBusy):
+            self.audit.approve(principal, "deploy", [("deploy-two", deploy_scope, "fixture")], None)
+        job = exchange(snapshot)["maintenance"]
+        self.assertEqual((job["op"], job["boot_id"], job["generation"]), ("reboot", first_boot, host["generation"]))
+        self.assertEqual(self.audit.get(request_id)["state"], "handed_off")
+        self.server.maintenance = monitor.RebootRequests(True, "fixture-observer", self.audit, policy)
+        self.assertIsNone(exchange(snapshot)["maintenance"])
+
+        wrong = {**job, "generation": "another-generation"}
+        self.assertIsNone(exchange(result(wrong, "observed", "accepted", next_boot))["maintenance"])
+        self.assertIsNone(exchange(result(job, "observed", "accepted", first_boot))["maintenance"])
+        self.assertEqual(self.audit.get(request_id)["state"], "handed_off")
+        self.assertIsNone(exchange(result(job, "unknown", "uncertain", None))["maintenance"])
+        self.assertEqual(self.http("GET", details)[1]["state"], "unknown")
+        with self.assertRaises(APActionBusy):
+            self.audit.approve(principal, "deploy", [("deploy-three", deploy_scope, "fixture")], None)
+        final = result(job, "observed", "uncertain", next_boot)
+        with patch.object(self.audit, "transition", side_effect=AuditUnavailable):
+            with self.assertRaises(OSError):
+                exchange(final)
+        self.assertIsNone(exchange(final)["maintenance"])
+        self.assertIsNone(exchange(final)["maintenance"])
+        self.assertEqual(self.http("GET", details)[1]["effect"], "boot_changed")
+        with monitor.database() as conn:
+            retained = json.loads(conn.execute("SELECT snapshot FROM observer").fetchone()["snapshot"])
+        self.assertNotIn("maintenance_result", retained)
+        self.audit.approve(principal, "deploy", [("deploy-four", deploy_scope, "fixture")], None)
+        events = [json.loads(row) for row in self.audit.export()]
+        self.assertEqual(sum(event["reason"] == "reboot_uncertain_boot_changed" for event in events), 1)
+
     def test_http_result_owner_and_view_data_boundary(self):
         self.start_http()
         scope = self.policy.station_scope(self.snapshot, self.node)

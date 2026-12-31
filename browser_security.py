@@ -78,6 +78,7 @@ class BrowserPolicy:
         self.replay_lock = threading.Lock()
         self.seen = {}
         self.grants = {}
+        self.reboot_grants = {}
         self.aps = {}
         self.radios = {}
         if self.mode == "basic-read":
@@ -102,6 +103,17 @@ class BrowserPolicy:
             if str(ipaddress.IPv4Address(ap)) != ap or not TOKEN.fullmatch(site):
                 raise ValueError("Invalid AP scope")
             self.aps[ap] = site
+        for actor, entries in config.get("reboot_grants", {}).items():
+            if not self.require_mfa or not TOKEN.fullmatch(actor) or not isinstance(entries, list):
+                raise ValueError("Reboot grants require an exact proxy identity and MFA")
+            targets = set()
+            for entry in entries:
+                if (not isinstance(entry, dict) or set(entry) != {"ap", "site"}
+                        or not isinstance(entry["ap"], str) or entry["ap"] not in self.aps
+                        or self.aps[entry["ap"]] != entry["site"] or entry["ap"] in targets):
+                    raise ValueError("Reboot grants require an exact AP and its enrolled site")
+                targets.add(entry["ap"])
+            self.reboot_grants[actor] = targets
         bssids = set()
         for node, radio in config.get("radios", {}).items():
             ap, _, interface = node.partition("#")
@@ -211,6 +223,11 @@ class BrowserPolicy:
         if self.mode == "proxy" and ap not in self.aps:
             return None
         return {"site": self.aps.get(ap), "ess": None, "ap": ap}
+
+    def reboot_scope(self, principal, ap):
+        if self.mode == principal.profile == "proxy" and ap in self.reboot_grants.get(principal.actor, ()):
+            return {"ap": ap, "site": self.aps[ap]}
+        return None
 
     def allows_scope(self, principal, action, scope, *, write=False):
         return scope is not None and self.allowed(principal, action, scope["site"], scope["ess"], write=write)

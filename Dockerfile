@@ -27,7 +27,7 @@ RUN set -eux; \
     install -d -o 10001 -g 10001 -m 0700 /rootfs/audit /rootfs/home/monitor; \
     install -d -o 10001 -g 10001 -m 0750 \
       /rootfs/run/roamwatch-relay /rootfs/run/roamwatch-ingress /rootfs/run/roamwatch-channel /rootfs/run/roamwatch-keys
-COPY monitor.py browser_security.py command_audit.py ap_ingress.py roam_events.py roam_diagnostics.py btm_dialogs.py clients.py roaming.py deployments.py syslog_server.py observer_channel.py observer_actions.py wifi.py wlan_probe.py wlan_results.py dashboard.html /rootfs/app/
+COPY monitor.py browser_security.py command_audit.py ap_ingress.py ap_maintenance.py ap_reboot_requests.py roam_events.py roam_diagnostics.py btm_dialogs.py clients.py roaming.py deployments.py syslog_server.py observer_channel.py observer_actions.py wifi.py wlan_probe.py wlan_results.py dashboard.html /rootfs/app/
 COPY data/ /rootfs/app/data/
 COPY LICENSE LICENSING.md THIRD_PARTY_NOTICES.md licenses/python-LICENSE.txt licenses/cryptography-BSD.txt /rootfs/usr/share/doc/roamwatch/
 RUN chmod 644 /rootfs/app/*.py /rootfs/app/dashboard.html /rootfs/app/data/README.md /rootfs/usr/share/doc/roamwatch/* \
